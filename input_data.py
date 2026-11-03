@@ -35,6 +35,18 @@ class CaseSettings:
     include_grid_tariff: bool
     include_degradation: bool
     prevent_simultaneous: bool      #evt droppe ?
+    fcr_market_share: float
+
+
+# Store hydro parameters
+@dataclass
+class HydroParameters:
+    P_hydro_max: float       
+    V_max: float             
+    V_init: float            
+    V_end_min: float         
+    energy_equivalent: float 
+    inflow_scale: float      
 
 
 def read_bool(value, label):
@@ -57,7 +69,7 @@ def load_cases(path):
     df = pd.read_excel(
         path,
         sheet_name="Cases",
-        usecols="A:H"
+        usecols="A:I"
     ).dropna(how="all")
 
     cases = []
@@ -72,6 +84,7 @@ def load_cases(path):
             include_grid_tariff=read_bool(row["include_grid_tariff"], "include_grid_tariff"),
             include_degradation=read_bool(row["include_degradation"], "include_degradation"),
             prevent_simultaneous=read_bool(row["prevent_simultaneous"], "prevent_simultaneous"),
+            fcr_market_share=float(row["fcr_market_share"]),
         )
 
         cases.append(case)
@@ -110,19 +123,108 @@ def load_input_data(path):                                                  #vur
         usecols="A:C"
     ).dropna(how="all")
 
-    # Interpret Excel timestamps as local Norwegian time
+    # Rename the source columns to the names used in the model
+    da = da.rename(columns={
+        "Delivery Start (CET)": "timestamp_start",
+        "Delivery End (CET)": "timestamp_end",
+        "NO3 Price (EUR)": "price_eur_per_mwh",
+    })
+
+    # Convert dates and times
     for column in ["timestamp_start", "timestamp_end"]:
-        da[column] = (
-            pd.to_datetime(da[column])
-            .dt.tz_localize("Europe/Oslo")
+        da[column] = pd.to_datetime(
+            da[column],
+            dayfirst=True,
+            errors="raise",
         )
+
+    # Select 1 October 2025
+    start = pd.Timestamp("2025-10-01")
+    end = pd.Timestamp("2025-10-02")
+
+    da = da.loc[
+        (da["timestamp_start"] >= start)
+        & (da["timestamp_start"] < end)
+    ].copy()
+
+    if len(da) != 96:
+        raise ValueError(
+            f"Expected 96 DA periods for 1 October, found {len(da)}."
+        )
+
+    # Interpret the timestamps as local Norwegian time
+    for column in ["timestamp_start", "timestamp_end"]:
+        da[column] = da[column].dt.tz_localize("Europe/Oslo")
 
     # Convert prices to numbers
     da["price_eur_per_mwh"] = pd.to_numeric(
-        da["price_eur_per_mwh"]
+        da["price_eur_per_mwh"],
+        errors="raise",
     )
 
     return batt, da.reset_index(drop=True)
+
+
+def load_hydro_parameters(path):
+    """Read hydropower parameters from Excel."""
+
+    df = pd.read_excel(
+        path,
+        sheet_name="Hydro",
+        usecols="A:B"
+    ).dropna(how="all")
+
+    values = df.set_index("parameter")["value"]
+
+    hydro = HydroParameters(
+        P_hydro_max=float(values["P_hydro_max"]),
+        V_max=float(values["V_max"]),
+        V_init=float(values["V_init"]),
+        V_end_min=float(values["V_end_min"]),
+        energy_equivalent=float(values["energy_equivalent"]),
+        inflow_scale=float(values["inflow_scale"]),
+    )
+
+    return hydro
+
+
+def load_inflow(path, da, hydro):
+    """Read daily inflow and match it to the DA periods."""
+
+    # Read the original Krinsvatn data
+    inflow = pd.read_excel(
+        path,
+        sheet_name="Inflow",
+        usecols="A:B",
+    ).dropna(how="all")
+
+    # Use the date, without the time of day
+    inflow["date"] = pd.to_datetime(
+        inflow["date"],
+        errors="raise",
+    ).dt.date
+
+    inflow["inflow_m3s"] = pd.to_numeric(
+        inflow["inflow_m3s"],
+        errors="raise",
+    )
+
+    if inflow["date"].duplicated().any():
+        raise ValueError("Duplicate dates found in the inflow data.")
+
+    # Find the inflow for each DA period
+    daily_inflow = inflow.set_index("date")["inflow_m3s"]
+    da_dates = da["timestamp_start"].dt.date
+    matched_inflow = da_dates.map(daily_inflow)
+
+    if matched_inflow.isna().any():
+        missing_dates = da_dates[matched_inflow.isna()].unique()
+        raise ValueError(f"Missing inflow data for: {missing_dates}")
+
+    # Scale the inflow to the modelled hydropower plant
+    scaled_inflow = matched_inflow * hydro.inflow_scale
+
+    return scaled_inflow.tolist()
 
 
 def validate_time_step(da, case):
@@ -143,7 +245,8 @@ def load_fcr_prices(path, da, include_fcr_n, area="NO3"):
         raise ValueError("DA data must contain complete hours.")
 
     if not include_fcr_n:
-        return [0.0] * (len(da) // 4)
+        hours = len(da) // 4
+        return [0.0] * hours, [0.0] * hours
 
     # Read the source data
     fcr = pd.read_excel(
@@ -205,4 +308,26 @@ def load_fcr_prices(path, da, include_fcr_n, area="NO3"):
             f"Missing FCR-N prices for {area}: {missing}"
         )
 
-    return prices.tolist()
+    # Read the FCR-N volume for the selected hours
+    selected["volume_mw"] = pd.to_numeric(
+        selected["FCR-N Volume MW"]
+        .astype(str)
+        .str.strip()
+        .str.replace(",", ".", regex=False),
+        errors="raise",
+    )
+
+    volumes = selected.set_index("timestamp_start")[
+        "volume_mw"
+    ].reindex(expected)
+
+    if volumes.isna().any():
+        missing = volumes.index[volumes.isna()].tolist()
+        raise ValueError(
+            f"Missing FCR-N volumes for {area}: {missing}"
+        )
+
+    if (volumes < 0).any():
+        raise ValueError("FCR-N volumes cannot be negative.")
+
+    return prices.tolist(), volumes.tolist()

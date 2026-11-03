@@ -21,6 +21,8 @@ def collect_results(m, da, batt, case):
             "energy_end_mwh": pyo.value(m.e[t + 1]),
             "fcr_capacity_mw": pyo.value(m.r_FCR[t // 4]),
             "fcr_price_eur_per_mw_h": pyo.value(m.lambda_FCR[t // 4]),
+            "fcr_market_volume_mw": pyo.value(m.FCRVolume[t // 4]),
+            "fcr_market_limit_mw": pyo.value(m.fcr_market_share * m.FCRVolume[t // 4]),
         })
 
     operation = pd.DataFrame(rows)
@@ -53,55 +55,91 @@ def collect_results(m, da, batt, case):
 
 
 
-def collect_constraint_results(m, dual_model, tolerance=1e-6):
-    """Collect slacks and duals for all active constraints."""
+def collect_constraint_results(m, dual_model, da):
+    """Collect slack and dual values for each constraint and time."""
+
+    period_constraints = {
+        "PowerLink", "SOC",
+        "ChargingLimit", "DischargingLimit",
+        "NoSimCh", "NoSimDis",
+        "FCRUpPower", "FCRDownPower",
+    }
+
+    hourly_constraints = {
+        "FCRMinimumBid", "FCRParticipation",
+        "FCRMarketVolume",
+    }
+
+    energy_constraints = {
+        "FCRUpEnergy", "FCRDownEnergy",
+    }
+
+    # Create one row for each period start, plus the final energy point
+    times = da["timestamp_start"].tolist()
+    times.append(da.iloc[-1]["timestamp_end"])
+
     slack_rows = []
     dual_rows = []
 
     for con in m.component_data_objects(
         pyo.Constraint, active=True
     ):
-        # Slack values from the original optimal solution
+        name = con.parent_component().local_name
+        index = con.index()
+
+        # Find the correct row and column name
+        if name in period_constraints:
+            time_index = index
+            column = name
+
+        elif name in hourly_constraints:
+            time_index = index * 4
+            column = name
+
+        elif name in energy_constraints:
+            time_index, offset = index
+            label = "start" if offset == 0 else "end"
+            column = f"{name}_{label}"
+
+        elif name == "EnergyLimits":
+            time_index = index
+            column = name
+
+        elif name == "InitSOC":
+            time_index = 0
+            column = name
+
+        elif name == "TerminalSOC":
+            time_index = len(da)
+            column = name
+
+        else:
+            raise ValueError(
+                f"Timestamp mapping missing for constraint: {name}"
+            )
+
+        timestamp = times[time_index].strftime(
+            "%d.%m.%Y %H:%M %z"
+        )
+
+        # Calculate slack from the original solution
         body = pyo.value(con.body)
 
-        lower = (
-            pyo.value(con.lower) if con.has_lb() else None
-        )
-        upper = (
-            pyo.value(con.upper) if con.has_ub() else None
-        )
+        if con.has_lb():
+            slack_rows.append({
+                "timestamp": timestamp,
+                "constraint": f"{column}_lower",
+                "slack": body - pyo.value(con.lower),
+            })
 
-        lower_slack = (
-            body - lower if lower is not None else None
-        )
-        upper_slack = (
-            upper - body if upper is not None else None
-        )
+        if con.has_ub():
+            slack_rows.append({
+                "timestamp": timestamp,
+                "constraint": f"{column}_upper",
+                "slack": pyo.value(con.upper) - body,
+            })
 
-        finite_slacks = [
-            value
-            for value in [lower_slack, upper_slack]
-            if value is not None
-        ]
-
-        slack_rows.append({
-            "constraint": con.name,
-            "body": body,
-            "lower_bound": lower,
-            "upper_bound": upper,
-            "lower_slack": lower_slack,
-            "upper_slack": upper_slack,
-            "binding": any(
-                abs(value) <= tolerance
-                for value in finite_slacks
-            ),
-            "violated": any(
-                value < -tolerance
-                for value in finite_slacks
-            ),
-        })
-
-        # Dual from the LP with integer decisions fixed
+        # Retrieve dual from the fixed-integer LP copy
         lp_con = dual_model.find_component(con.name)
 
         if lp_con is None:
@@ -109,57 +147,46 @@ def collect_constraint_results(m, dual_model, tolerance=1e-6):
                 f"Constraint missing in dual model: {con.name}"
             )
 
-        index = con.index()
-        constraint_name = con.parent_component().local_name
-
-        if isinstance(index, tuple):
-            # Example: FCRUpEnergy[t, offset]
-            period_index = index[0]
-            suffix = "_".join(str(i) for i in index[1:])
-            constraint_name += f"_offset_{suffix}"
-
-        elif index is None:
-            # Scalar constraints: InitSOC and TerminalSOC
-            period_index = "scalar"
-
-        else:
-            period_index = index
-
         dual_rows.append({
-            "period_index": period_index,
-            "constraint": constraint_name,
+            "timestamp": timestamp,
+            "constraint": column,
             "dual": dual_model.dual.get(lp_con, None),
         })
 
-    slack = pd.DataFrame(slack_rows)
-
-    # One column per constraint type
-    dual_long = pd.DataFrame(dual_rows)
-
-    # Preserve the order of indices and constraints in the model
-    index_order = dual_long["period_index"].drop_duplicates().tolist()
-    column_order = dual_long["constraint"].drop_duplicates().tolist()
-
-    duals = (
-        dual_long.pivot(
-            index="period_index",
-            columns="constraint",
-            values="dual",
-        )
-        .reindex(index=index_order, columns=column_order)
-        .reset_index()
+    # Convert from one row per constraint to one column per constraint
+    slack = pd.DataFrame(slack_rows).pivot(
+        index="timestamp",
+        columns="constraint",
+        values="slack",
     )
 
+    duals = pd.DataFrame(dual_rows).pivot(
+        index="timestamp",
+        columns="constraint",
+        values="dual",
+    )
+
+    # Keep the same chronological order as the input data
+    time_labels = [
+        time.strftime("%d.%m.%Y %H:%M %z")
+        for time in times
+    ]
+
+    slack = slack.reindex(time_labels).reset_index()
+    duals = duals.reindex(time_labels).reset_index()
+
+    slack.columns.name = None
     duals.columns.name = None
 
     return slack, duals
 
 
-# Replace the existing results.xlsx when rerunning a case with the same name.
+
+# Replace results.xlsx when rerunning a case with the same name.
 def save_results(
     summary, operation, inputs, slack, duals, output_dir
 ):
-    """Save results, settings, slacks and duals to Excel."""
+    """Save results, slack and dual values to Excel."""
     output_dir.mkdir(parents=True, exist_ok=True)
 
     with pd.ExcelWriter(output_dir / "results.xlsx") as writer:
@@ -179,7 +206,34 @@ def save_results(
             writer, sheet_name="Duals", index=False
         )
 
-        
+
+def save_hydro_results(m, da, inflow, output_dir):
+    """Save the hydropower schedule and reservoir results to Excel."""
+
+    rows = []
+
+    for t in m.T:
+        rows.append({
+            "timestamp_start": da.iloc[t]["timestamp_start"].strftime(
+                "%Y-%m-%d %H:%M:%S %z"
+            ),
+            "timestamp_end": da.iloc[t]["timestamp_end"].strftime(
+                "%Y-%m-%d %H:%M:%S %z"
+            ),
+            "da_price_eur_per_mwh": da.iloc[t]["price_eur_per_mwh"],
+            "hydro_production_mw": pyo.value(m.p_hydro[t]),
+            "inflow_m3s": inflow[t],
+            "spill_m3s": pyo.value(m.spill[t]),
+            "reservoir_start_mill_m3": pyo.value(m.v[t]),
+            "reservoir_end_mill_m3": pyo.value(m.v[t + 1]),
+        })
+
+    operation = pd.DataFrame(rows)
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    operation.to_excel(output_dir / "hydro_results.xlsx", index=False)
+
+
 
 def plot_results1(m, batt, case, output_dir):
     """Plot prices, DA operation, FCR-N capacity and stored energy."""
@@ -440,7 +494,7 @@ def plot_results(m, batt, case, output_dir):
 
     fig.suptitle(
         f"{case.case_name}\n"
-        f"Net DA revenue: {pyo.value(m.DARevenue):.2f} EUR | "
+        f"DA revenue: {pyo.value(m.DARevenue):.2f} EUR | "
         f"FCR-N revenue: {pyo.value(m.FCRRevenue):.2f} EUR | "
         f"Profit: {pyo.value(m.Profit):.2f} EUR"
     )

@@ -1,10 +1,9 @@
 from pathlib import Path
 import pyomo.environ as pyo
 
-from input_data import load_cases, load_input_data, validate_time_step, load_fcr_prices
-from model import build_model, solve_model
-from model import build_model, solve_model, solve_dual_model
-from results import (collect_results, collect_constraint_results, save_results, plot_results)
+from input_data import load_cases, load_input_data, validate_time_step, load_fcr_prices, load_hydro_parameters, load_inflow
+from model import build_model, solve_model, solve_dual_model, build_hydro_model
+from results import collect_results, collect_constraint_results, save_results, plot_results, save_hydro_results
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -19,13 +18,15 @@ def run_case(case, batt, da):
 
     da_prices = da["price_eur_per_mwh"].tolist()
 
-    fcr_prices = load_fcr_prices(
+    fcr_prices, fcr_volumes = load_fcr_prices(
         PROJECT_DIR / "input_data.xlsx",
         da,
         case.include_fcr_n,
     )
 
-    m = build_model(da_prices, batt, case, fcr_prices)
+    m = build_model(
+        da_prices, batt, case, fcr_prices, fcr_volumes
+    )
     solve_model(m)
 
     # Collect the original optimal operating solution
@@ -36,7 +37,7 @@ def run_case(case, batt, da):
     # Solve a separate LP copy to obtain dual values
     dual_model = solve_dual_model(m)
 
-    slack, duals = collect_constraint_results(m, dual_model)
+    slack, duals = collect_constraint_results(m, dual_model, da)
 
     output_dir = PROJECT_DIR / "results" / case.case_name
 
@@ -48,9 +49,34 @@ def run_case(case, batt, da):
 
 def main():
     """Read Excel inputs and run the selected cases."""
+
+    # Read input data
     batt, da = load_input_data(PROJECT_DIR / "input_data.xlsx")
     cases = load_cases(PROJECT_DIR / "cases.xlsx")
+    hydro = load_hydro_parameters(PROJECT_DIR / "input_data.xlsx")
+    inflow = load_inflow(PROJECT_DIR / "input_data.xlsx", da, hydro)
 
+    # Build and solve the hydropower model
+    hydro_model = build_hydro_model(
+        da_prices=da["price_eur_per_mwh"].tolist(),
+        hydro=hydro,
+        inflow=inflow,
+        delta_h=0.25,
+    )
+
+    solve_model(hydro_model)
+
+    # Save hydropower results
+    save_hydro_results(
+        hydro_model,
+        da,
+        inflow,
+        PROJECT_DIR / "results" / "Hydro_DA",
+    )
+
+    print(f"Hydro DA revenue: {pyo.value(hydro_model.Profit):.2f} EUR")
+
+    # Run the selected battery cases
     for case in cases:
         if case.run_case:
             run_case(case, batt, da)

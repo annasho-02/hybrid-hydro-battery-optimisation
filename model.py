@@ -3,7 +3,82 @@ import pyomo.environ as pyo
 from input_data import BatteryParams, CaseSettings
 
 
-def build_model(da_prices: list[float], batt: BatteryParams, case: CaseSettings, fcr_prices: list[float]) -> pyo.ConcreteModel:
+
+def build_hydro_model(da_prices, hydro, inflow, delta_h):
+    """Build a hydropower model for day-ahead optimisation."""
+
+    T = len(da_prices)
+
+    m = pyo.ConcreteModel("Hydro_DA")
+
+    # SETS
+    m.T = pyo.RangeSet(0, T - 1)
+    m.E = pyo.RangeSet(0, T)
+
+    # DECISION VARIABLES
+    m.p_hydro = pyo.Var(m.T, domain=pyo.NonNegativeReals, bounds=(0, hydro.P_hydro_max))
+    m.v = pyo.Var(m.E, domain=pyo.NonNegativeReals, bounds=(0, hydro.V_max))
+    m.spill = pyo.Var(m.T, domain=pyo.NonNegativeReals)
+
+
+    # CONSTRAINTS
+
+    # Reservoir balance
+    def reservoir_balance_rule(m, t):
+        # 3.6 converts flow in m³/s and energy equivalent in kWh/m³ to MW
+        turbine_flow = m.p_hydro[t] / (
+            3.6 * hydro.energy_equivalent
+        )
+
+        # 3600 converts hours to seconds; 1e6 converts m³ to million m³
+        flow_to_volume = 3600 * delta_h / 1_000_000
+
+        return (
+            m.v[t + 1]
+            == m.v[t]
+            + flow_to_volume * (
+                inflow[t] - turbine_flow - m.spill[t]
+            )
+        )
+
+    m.ReservoirBalance = pyo.Constraint(m.T, rule=reservoir_balance_rule)
+
+
+    # Initial and minimum terminal reservoir volume
+    m.InitReservoir = pyo.Constraint(
+        expr=m.v[0] == hydro.V_init
+    )
+
+    m.TerminalReservoir = pyo.Constraint(
+        expr=m.v[T] >= hydro.V_end_min
+    )
+
+    # Keep hydropower production constant within each hour
+    def hourly_hydro_rule(m, t):
+        if t % 4 == 0:
+            return pyo.Constraint.Skip
+
+        return m.p_hydro[t] == m.p_hydro[t - 1]
+
+    m.HourlyHydro = pyo.Constraint(m.T, rule=hourly_hydro_rule)
+
+
+    # OBJECTIVE
+
+    # Maximise day-ahead revenue from hydropower
+    m.Profit = pyo.Objective(
+        expr=sum(
+            da_prices[t] * m.p_hydro[t] * delta_h
+            for t in m.T
+        ),
+        sense=pyo.maximize,
+    )
+
+    return m
+
+
+
+def build_model(da_prices: list[float], batt: BatteryParams, case: CaseSettings, fcr_prices: list[float], fcr_volumes: list[float]) -> pyo.ConcreteModel:
 
     T = len(da_prices)
 
@@ -22,6 +97,8 @@ def build_model(da_prices: list[float], batt: BatteryParams, case: CaseSettings,
     m.lambda_FCR = pyo.Param(m.H, initialize=dict(enumerate(fcr_prices)),within=pyo.Reals)
     m.grid_tariff = pyo.Param(initialize=batt.grid_tariff if case.include_grid_tariff else 0)
     m.degr_cost = pyo.Param(initialize=batt.degr_cost_per_mwh if case.include_degradation else 0)
+    m.FCRVolume = pyo.Param(m.H, initialize=dict(enumerate(fcr_volumes)), within=pyo.NonNegativeReals)      # Historical FCR-N market volume per hour [MW]
+    m.fcr_market_share = pyo.Param(initialize=case.fcr_market_share, within=pyo.UnitInterval)       # Maximum assumed share of the historical market volume
 
     m.fcr_power_factor = pyo.Param(initialize=1.34)         # Power reserved in each direction per MW of FCR-N capacity
     m.fcr_energy_hours = pyo.Param(initialize=1.0)          # Required full-delivery duration in each direction [h]
@@ -168,6 +245,18 @@ def build_model(da_prices: list[float], batt: BatteryParams, case: CaseSettings,
 
     m.FCRMinimumBid = pyo.Constraint(m.H, rule=fcr_minimum_bid_rule)
     m.FCRParticipation = pyo.Constraint(m.H, rule=fcr_participation_rule)
+
+
+
+    # Limit accepted FCR-N capacity to a share of market volume
+    def fcr_market_volume_rule(m, h):
+        return (
+            m.r_FCR[h]
+            <= m.fcr_market_share * m.FCRVolume[h]
+        )
+
+    m.FCRMarketVolume = pyo.Constraint(m.H, rule=fcr_market_volume_rule)
+
 
     # ------------------------------------------
 
