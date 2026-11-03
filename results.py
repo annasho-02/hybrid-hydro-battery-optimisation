@@ -17,6 +17,8 @@ def collect_results(m, da, batt, case):
             "charge_mw": pyo.value(m.p_ch[t]),
             "discharge_mw": pyo.value(m.p_dis[t]),
             "da_power_mw": pyo.value(m.p_DA[t]),
+            "hydro_production_mw": pyo.value(m.p_hydro_fixed[t]),
+            "grid_power_mw": pyo.value(m.p_grid[t]),
             "energy_start_mwh": pyo.value(m.e[t]),
             "energy_end_mwh": pyo.value(m.e[t + 1]),
             "fcr_capacity_mw": pyo.value(m.r_FCR[t // 4]),
@@ -30,18 +32,24 @@ def collect_results(m, da, batt, case):
     summary = pd.DataFrame({
         "metric": [
             "case_name",
-            "da_revenue_eur",
+            "battery_da_revenue_eur",
+            "hydro_da_revenue_eur",
+            "total_da_revenue_eur",
             "fcr_revenue_eur",
             "grid_cost_eur",
             "degradation_cost_eur",
+            "battery_profit_eur",
             "profit_eur",
         ],
         "value": [
             case.case_name,
             pyo.value(m.DARevenue),
+            pyo.value(m.HydroDARevenue),
+            pyo.value(m.TotalDARevenue),
             pyo.value(m.FCRRevenue),
             pyo.value(m.GridCost),
             pyo.value(m.DegradationCost),
+            pyo.value(m.BatteryProfit),
             pyo.value(m.Profit),
         ],
     })
@@ -63,6 +71,7 @@ def collect_constraint_results(m, dual_model, da):
         "ChargingLimit", "DischargingLimit",
         "NoSimCh", "NoSimDis",
         "FCRUpPower", "FCRDownPower",
+        "GridExport", "GridImport",
     }
 
     hourly_constraints = {
@@ -235,126 +244,6 @@ def save_hydro_results(m, da, inflow, output_dir):
 
 
 
-def plot_results1(m, batt, case, output_dir):
-    """Plot prices, DA operation, FCR-N capacity and stored energy."""
-    hours = [t * case.delta_h for t in range(len(m.T) + 1)]
-
-    prices = [pyo.value(m.lambda_DA[t]) for t in m.T]
-    charging = [-pyo.value(m.p_ch[t]) for t in m.T]
-    discharging = [pyo.value(m.p_dis[t]) for t in m.T]
-    energy = [pyo.value(m.e[t]) for t in m.E]
-
-    # Repeat each hourly reserve value for its four DA periods
-    reserve = [pyo.value(m.r_FCR[t // 4]) for t in m.T]
-
-    power_factor = pyo.value(m.fcr_power_factor)
-    duration = pyo.value(m.fcr_energy_hours)
-
-    # Available DA power after reserving FCR-N capacity
-    upper_power = [
-        batt.P_dis_max - power_factor * r for r in reserve
-    ]
-    lower_power = [
-        -batt.P_ch_max + power_factor * r for r in reserve
-    ]
-
-    # Required energy buffers
-    lower_energy = [
-        batt.E_min + r * duration / batt.eta_dis for r in reserve
-    ]
-    upper_energy = [
-        batt.E_max - batt.eta_ch * r * duration for r in reserve
-    ]
-
-    fig, axes = plt.subplots(
-        4, 1,
-        figsize=(11, 11),
-        sharex=True,
-        constrained_layout=True,
-    )
-
-    # 1. Day-ahead prices
-    axes[0].stairs(prices, hours, color="black")
-    axes[0].set_ylabel("DA price\n[EUR/MWh]")
-
-    # 2. DA charging and discharging
-    axes[1].stairs(
-        charging, hours,
-        fill=True, alpha=0.7, label="DA charging"
-    )
-    axes[1].stairs(
-        discharging, hours,
-        fill=True, alpha=0.7, label="DA discharging"
-    )
-    axes[1].stairs(
-        upper_power, hours,
-        color="grey", linestyle="--", label="Available DA limits"
-    )
-    axes[1].stairs(
-        lower_power, hours,
-        color="grey", linestyle="--"
-    )
-    axes[1].axhline(0, color="black", linewidth=0.7)
-    axes[1].set_ylabel("Power [MW]")
-    axes[1].legend(loc="upper right")
-
-    # 3. Reserved FCR-N capacity, not activated power
-    axes[2].stairs(
-        reserve, hours,
-        color="tab:purple", label="FCR-N capacity"
-    )
-    axes[2].set_ylim(bottom=0)
-    axes[2].set_ylabel("FCR-N [MW]")
-    axes[2].legend(loc="upper right")
-
-    # 4. Stored energy and required buffers
-    axes[3].plot(
-        hours, energy,
-        color="tab:green", label="Stored energy"
-    )
-    axes[3].axhline(
-        batt.E_min,
-        color="grey", linestyle=":", label="Battery energy limits"
-    )
-    axes[3].axhline(
-        batt.E_max,
-        color="grey", linestyle=":"
-    )
-
-    if case.include_fcr_n:
-        axes[3].stairs(
-            lower_energy, hours,
-            color="tab:red", linestyle="--",
-            label="FCR-N energy limits"
-        )
-        axes[3].stairs(
-            upper_energy, hours,
-            color="tab:red", linestyle="--"
-        )
-
-    axes[3].set_ylabel("Stored energy\n[MWh]")
-    axes[3].set_xlabel("Time [h]")
-    axes[3].legend(loc="upper right")
-
-    for ax in axes:
-        ax.grid(alpha=0.3)
-        ax.set_xlim(0, hours[-1])
-
-    fig.suptitle(
-        f"{case.case_name} — profit: {pyo.value(m.Profit):.2f} EUR"
-    )
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_dir / "operation.png", dpi=300)
-    fig.savefig(output_dir / "operation.pdf")
-
-    plt.show()
-    plt.close(fig)
-
-
-
-
-
 def plot_results(m, batt, case, output_dir):
     """Plot prices, battery operation and FCR-N reserves."""
     hours = [t * case.delta_h for t in range(len(m.T) + 1)]
@@ -388,8 +277,8 @@ def plot_results(m, batt, case, output_dir):
     ]
 
     fig, axes = plt.subplots(
-        4, 1,
-        figsize=(11, 11),
+        5, 1,
+        figsize=(11, 14),
         sharex=True,
         constrained_layout=True,
     )
@@ -484,19 +373,68 @@ def plot_results(m, batt, case, output_dir):
         color="grey", linestyle=":",
     )
     axes[3].set_ylabel("Stored energy\n[MWh]")
-    axes[3].set_xlabel("Time [h]")
     axes[3].set_xticks(range(0, 25, 2))
     axes[3].legend(loc="upper right")
 
+    # 5. Hydropower and combined power at the grid connection
+    hydro_power = [pyo.value(m.p_hydro_fixed[t]) for t in m.T]
+    grid_power = [pyo.value(m.p_grid[t]) for t in m.T]
+
+    # Same reserve margin as in the grid constraints
+    reserve_margin = [power_factor * r for r in reserve]
+    grid_upper = [p + margin for p, margin in zip(grid_power, reserve_margin)]
+    grid_lower = [p - margin for p, margin in zip(grid_power, reserve_margin)]
+
+    axes[4].stairs(
+        hydro_power, hours,
+        color="tab:blue", linestyle="--",
+        label="Fixed hydropower",
+    )
+    axes[4].stairs(
+        grid_power, hours,
+        color="black",
+        label="Scheduled grid power",
+    )
+
+    if case.include_fcr_n:
+        axes[4].fill_between(
+            hours,
+            grid_lower + [grid_lower[-1]],
+            grid_upper + [grid_upper[-1]],
+            step="post",
+            color="tab:purple", alpha=0.2,
+            label="Reserved FCR-N power margin",
+        )
+
+    if case.include_grid_limits:
+        axes[4].axhline(
+            pyo.value(m.P_export_max),
+            color="tab:red", linestyle=":",
+            label="Grid limits",
+        )
+        axes[4].axhline(
+            -pyo.value(m.P_import_max),
+            color="tab:red", linestyle=":",
+        )
+
+    axes[4].axhline(0, color="grey", linewidth=0.7)
+    axes[4].set_ylabel("Grid power\n[MW]")
+    axes[4].set_xlabel("Time [h]")
+    axes[4].set_xticks(range(0, 25, 2))
+    axes[4].legend(loc="upper right")
+    
+    
     for ax in axes:
         ax.grid(alpha=0.3)
         ax.set_xlim(0, hours[-1])
 
     fig.suptitle(
         f"{case.case_name}\n"
-        f"DA revenue: {pyo.value(m.DARevenue):.2f} EUR | "
-        f"FCR-N revenue: {pyo.value(m.FCRRevenue):.2f} EUR | "
-        f"Profit: {pyo.value(m.Profit):.2f} EUR"
+        f"Battery DA: {pyo.value(m.DARevenue):.3f} EUR | "
+        f"FCR-N: {pyo.value(m.FCRRevenue):.3f} EUR | "
+        f"Hydro DA: {pyo.value(m.HydroDARevenue):.3f} EUR\n"
+        f"Battery profit: {pyo.value(m.BatteryProfit):.3f} EUR | "
+        f"Total profit: {pyo.value(m.Profit):.3f} EUR"
     )
 
     output_dir.mkdir(parents=True, exist_ok=True)

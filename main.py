@@ -1,7 +1,7 @@
 from pathlib import Path
 import pyomo.environ as pyo
 
-from input_data import load_cases, load_input_data, validate_time_step, load_fcr_prices, load_hydro_parameters, load_inflow
+from input_data import load_cases, load_input_data, validate_time_step, load_fcr_prices, load_hydro_parameters, load_inflow, load_grid_parameters
 from model import build_model, solve_model, solve_dual_model, build_hydro_model
 from results import collect_results, collect_constraint_results, save_results, plot_results, save_hydro_results
 
@@ -9,7 +9,7 @@ from results import collect_results, collect_constraint_results, save_results, p
 PROJECT_DIR = Path(__file__).resolve().parent
 
 
-def run_case(case, batt, da):
+def run_case(case, batt, da, hydro_schedule, grid):
     """Build, solve and save results for one case."""
     validate_time_step(da, case)
 
@@ -25,7 +25,7 @@ def run_case(case, batt, da):
     )
 
     m = build_model(
-        da_prices, batt, case, fcr_prices, fcr_volumes
+        da_prices, batt, case, fcr_prices, fcr_volumes, hydro_schedule, grid
     )
     solve_model(m)
 
@@ -55,6 +55,8 @@ def main():
     cases = load_cases(PROJECT_DIR / "cases.xlsx")
     hydro = load_hydro_parameters(PROJECT_DIR / "input_data.xlsx")
     inflow = load_inflow(PROJECT_DIR / "input_data.xlsx", da, hydro)
+    grid = load_grid_parameters(PROJECT_DIR / "input_data.xlsx")
+
 
     # Build and solve the hydropower model
     hydro_model = build_hydro_model(
@@ -66,6 +68,12 @@ def main():
 
     solve_model(hydro_model)
 
+    # Extract the optimised hydropower schedule [MW]
+    hydro_schedule = [
+        pyo.value(hydro_model.p_hydro[t])
+        for t in hydro_model.T
+    ]
+
     # Save hydropower results
     save_hydro_results(
         hydro_model,
@@ -74,12 +82,10 @@ def main():
         PROJECT_DIR / "results" / "Hydro_DA",
     )
 
-    print(f"Hydro DA revenue: {pyo.value(hydro_model.Profit):.2f} EUR")
-
     # Run the selected battery cases
     for case in cases:
         if case.run_case:
-            run_case(case, batt, da)
+            run_case(case, batt, da, hydro_schedule, grid)
 
 
 if __name__ == "__main__":

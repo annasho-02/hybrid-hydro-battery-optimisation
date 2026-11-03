@@ -34,8 +34,10 @@ class CaseSettings:
     include_fcr_n: bool
     include_grid_tariff: bool
     include_degradation: bool
-    prevent_simultaneous: bool      #evt droppe ?
+    prevent_simultaneous: bool      
     fcr_market_share: float
+    hydro_mode: str
+    include_grid_limits: bool
 
 
 # Store hydro parameters
@@ -46,7 +48,14 @@ class HydroParameters:
     V_init: float            
     V_end_min: float         
     energy_equivalent: float 
-    inflow_scale: float      
+    inflow_scale: float     
+
+
+# Store grid connection parameters
+@dataclass
+class GridParameters:
+    P_export_max: float  # Maximum export to the grid [MW]
+    P_import_max: float  # Maximum import from the grid [MW]
 
 
 def read_bool(value, label):
@@ -69,12 +78,21 @@ def load_cases(path):
     df = pd.read_excel(
         path,
         sheet_name="Cases",
-        usecols="A:I"
+        usecols="A:K"
     ).dropna(how="all")
 
     cases = []
 
     for _, row in df.iterrows():
+
+        hydro_mode = str(row["hydro_mode"]).strip().lower()
+
+        if hydro_mode not in ("none", "fixed"):
+            raise ValueError(
+                f"Invalid hydro_mode: {hydro_mode!r}. "
+                "Expected 'none' or 'fixed'."
+            )
+
         case = CaseSettings(
             case_name=str(row["case_name"]).strip(),
             run_case=read_bool(row["run_case"], "run_case"),
@@ -85,6 +103,8 @@ def load_cases(path):
             include_degradation=read_bool(row["include_degradation"], "include_degradation"),
             prevent_simultaneous=read_bool(row["prevent_simultaneous"], "prevent_simultaneous"),
             fcr_market_share=float(row["fcr_market_share"]),
+            hydro_mode=hydro_mode,
+            include_grid_limits=read_bool(row["include_grid_limits"], "include_grid_limits"),
         )
 
         cases.append(case)
@@ -138,9 +158,9 @@ def load_input_data(path):                                                  #vur
             errors="raise",
         )
 
-    # Select 1 October 2025
-    start = pd.Timestamp("2025-10-01")
-    end = pd.Timestamp("2025-10-02")
+    # Select 19 November 2025
+    start = pd.Timestamp("2025-11-19")
+    end = pd.Timestamp("2025-11-20")
 
     da = da.loc[
         (da["timestamp_start"] >= start)
@@ -149,7 +169,7 @@ def load_input_data(path):                                                  #vur
 
     if len(da) != 96:
         raise ValueError(
-            f"Expected 96 DA periods for 1 October, found {len(da)}."
+            f"Expected 96 DA periods for the selected date, found {len(da)}."
         )
 
     # Interpret the timestamps as local Norwegian time
@@ -225,6 +245,28 @@ def load_inflow(path, da, hydro):
     scaled_inflow = matched_inflow * hydro.inflow_scale
 
     return scaled_inflow.tolist()
+
+
+def load_grid_parameters(path):
+    """Read shared grid connection limits from Excel."""
+
+    df = pd.read_excel(
+        path,
+        sheet_name="Grid",
+        usecols="A:B",
+    ).dropna(how="all")
+
+    values = df.set_index("parameter")["value"]
+
+    grid = GridParameters(
+        P_export_max=float(values["P_export_max"]),
+        P_import_max=float(values["P_import_max"]),
+    )
+
+    if grid.P_export_max < 0 or grid.P_import_max < 0:
+        raise ValueError("Grid capacities must be non-negative.")
+
+    return grid
 
 
 def validate_time_step(da, case):

@@ -1,6 +1,6 @@
 import pyomo.environ as pyo
 
-from input_data import BatteryParams, CaseSettings
+from input_data import BatteryParams, CaseSettings, GridParameters
 
 
 
@@ -78,9 +78,22 @@ def build_hydro_model(da_prices, hydro, inflow, delta_h):
 
 
 
-def build_model(da_prices: list[float], batt: BatteryParams, case: CaseSettings, fcr_prices: list[float], fcr_volumes: list[float]) -> pyo.ConcreteModel:
+def build_model(
+    da_prices: list[float],
+    batt: BatteryParams,
+    case: CaseSettings,
+    fcr_prices: list[float],
+    fcr_volumes: list[float],
+    hydro_schedule: list[float],
+    grid: GridParameters,
+) -> pyo.ConcreteModel:
 
     T = len(da_prices)
+
+    if len(hydro_schedule) != T:
+        raise ValueError(
+            "The hydropower schedule must have one value per DA period."
+        )
 
     m = pyo.ConcreteModel(case.case_name)
 
@@ -104,6 +117,33 @@ def build_model(da_prices: list[float], batt: BatteryParams, case: CaseSettings,
     m.fcr_energy_hours = pyo.Param(initialize=1.0)          # Required full-delivery duration in each direction [h]
     m.fcr_min_bid = pyo.Param(initialize=0.1)               # Minimum capacity offered when participating [MW]
     m.fcr_max_bid = pyo.Param(initialize=((batt.P_ch_max + batt.P_dis_max) / (2 * pyo.value(m.fcr_power_factor))))             # Power-based upper bound used to link capacity to participation [MW]
+
+    # Select hydropower production for this case
+    if case.hydro_mode == "fixed":
+        selected_hydro = hydro_schedule
+    elif case.hydro_mode == "none":
+        selected_hydro = [0.0] * T
+    else:
+        raise ValueError(
+            f"Unsupported hydro_mode: {case.hydro_mode!r}"
+        )
+
+    m.p_hydro_fixed = pyo.Param(
+        m.T,
+        initialize=dict(enumerate(selected_hydro)),
+        within=pyo.NonNegativeReals,
+    )
+
+    # Shared grid connection capacities [MW]
+    m.P_export_max = pyo.Param(
+        initialize=grid.P_export_max,
+        within=pyo.NonNegativeReals,
+    )
+
+    m.P_import_max = pyo.Param(
+        initialize=grid.P_import_max,
+        within=pyo.NonNegativeReals,
+    )
 
 
     #Decision variables
@@ -137,6 +177,13 @@ def build_model(da_prices: list[float], batt: BatteryParams, case: CaseSettings,
         return m.p_DA[t] == m.p_dis[t] - m.p_ch[t]
 
     m.PowerLink = pyo.Constraint(m.T, rule=power_link_rule)
+
+
+    # Combined scheduled power at the grid connection [MW]
+    m.p_grid = pyo.Expression(
+        m.T,
+        rule=lambda m, t: m.p_hydro_fixed[t] + m.p_DA[t],
+    )
 
 
     # Battery energy balance
@@ -260,15 +307,64 @@ def build_model(da_prices: list[float], batt: BatteryParams, case: CaseSettings,
 
     # ------------------------------------------
 
+    # GRID CONSTRAINTS
+
+    # Shared export capacity, including upward reserve margin
+    def grid_export_rule(m, t):
+        h = t // 4
+        reserve_margin = m.fcr_power_factor * m.r_FCR[h]
+
+        return (
+            m.p_grid[t] + reserve_margin
+            <= m.P_export_max
+        )
+
+
+    # Shared import capacity, including downward reserve margin
+    def grid_import_rule(m, t):
+        h = t // 4
+        reserve_margin = m.fcr_power_factor * m.r_FCR[h]
+
+        return (
+            m.p_grid[t] - reserve_margin
+            >= -m.P_import_max
+        )
+
+    if case.include_grid_limits:
+        m.GridExport = pyo.Constraint(
+            m.T, rule=grid_export_rule
+        )
+        m.GridImport = pyo.Constraint(
+            m.T, rule=grid_import_rule
+        )
+
+
+     # ------------------------------------------
+
 
     # REVENUE AND COSTS
 
+    # Battery revenue from day-ahead market, including both charging and discharging.
     m.DARevenue = pyo.Expression(
         expr=sum(
             m.lambda_DA[t] * m.p_DA[t] * m.delta_h
             for t in m.T
         )
     )
+
+    # DA revenue from the fixed hydropower schedule [EUR]
+    m.HydroDARevenue = pyo.Expression(
+        expr=sum(
+            m.lambda_DA[t] * m.p_hydro_fixed[t] * m.delta_h
+            for t in m.T
+        )
+    )
+
+    # Combined DA revenue from battery and hydropower [EUR]
+    m.TotalDARevenue = pyo.Expression(
+        expr=m.DARevenue + m.HydroDARevenue
+    )
+
 
     # Grid tariff applies only to charging energy drawn from the grid.
     m.GridCost = pyo.Expression(
@@ -297,8 +393,17 @@ def build_model(da_prices: list[float], batt: BatteryParams, case: CaseSettings,
 
     # OBJECTIVE
 
+    # Battery revenue minus battery costs [EUR]
+    m.BatteryProfit = pyo.Expression(
+        expr=m.DARevenue
+        + m.FCRRevenue
+        - m.GridCost
+        - m.DegradationCost
+    )
+
+    # Combined result from battery and fixed hydropower [EUR]
     m.Profit = pyo.Expression(
-        expr=m.DARevenue + m.FCRRevenue- m.GridCost - m.DegradationCost
+        expr=m.BatteryProfit + m.HydroDARevenue
     )
 
     m.Obj = pyo.Objective(
