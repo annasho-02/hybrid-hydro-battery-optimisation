@@ -3,7 +3,7 @@ import pyomo.environ as pyo
 
 from input_data import load_cases, load_input_data, validate_time_step, load_fcr_prices, load_hydro_parameters, load_inflow, load_grid_parameters
 from model import build_model, solve_model, solve_dual_model, build_hydro_model
-from results import collect_results, collect_constraint_results, save_results, plot_results, save_hydro_results
+from results import collect_results, collect_constraint_results, save_results, plot_results, save_hydro_results, plot_binding_constraints
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -42,8 +42,8 @@ def run_case(case, batt, da, hydro_schedule, grid):
     output_dir = PROJECT_DIR / "results" / case.case_name
 
     save_results(summary, operation, inputs, slack, duals, output_dir)
-    plot_results(m, batt, case, output_dir)
-
+    plot_results(m, batt, case, output_dir, da)
+    plot_binding_constraints(m, da, case, output_dir)
     print(f"{case.case_name}: {pyo.value(m.Profit):.2f} EUR")
 
 
