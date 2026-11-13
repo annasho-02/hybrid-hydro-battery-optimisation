@@ -1,15 +1,15 @@
 from pathlib import Path
 import pyomo.environ as pyo
 
-from input_data import load_cases, load_input_data, validate_time_step, load_fcr_prices, load_hydro_parameters, load_inflow, load_grid_parameters
+from input_data import load_cases, load_input_data, validate_time_step, load_fcr_prices, load_hydro_parameters, load_inflow, load_grid_parameters, load_mfrr_data
 from model import build_model, solve_model, solve_dual_model, build_hydro_model
-from results import collect_results, collect_constraint_results, save_results, plot_results, save_hydro_results, plot_binding_constraints
+from results import collect_results, collect_constraint_results, save_results, plot_results, save_hydro_results, plot_binding_constraints, plot_results2, plot_binding_constraints2, plot_hydro_comparison
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
 
 
-def run_case(case, batt, da, hydro_schedule, grid):
+def run_case(case, batt, da, hydro_schedule, grid, hydro, inflow):
     """Build, solve and save results for one case."""
     validate_time_step(da, case)
 
@@ -24,9 +24,15 @@ def run_case(case, batt, da, hydro_schedule, grid):
         case.include_fcr_n,
     )
 
-    m = build_model(
-        da_prices, batt, case, fcr_prices, fcr_volumes, hydro_schedule, grid
+    mfrr = load_mfrr_data(
+        PROJECT_DIR / "input_data.xlsx", da, case.include_mfrr_eam
     )
+
+    m = build_model(
+        da_prices, batt, case, fcr_prices, fcr_volumes,
+        hydro_schedule, grid, mfrr, hydro, inflow
+    )
+
     solve_model(m)
 
     # Collect the original optimal operating solution
@@ -42,8 +48,8 @@ def run_case(case, batt, da, hydro_schedule, grid):
     output_dir = PROJECT_DIR / "results" / case.case_name
 
     save_results(summary, operation, inputs, slack, duals, output_dir)
-    plot_results(m, batt, case, output_dir, da)
-    plot_binding_constraints(m, da, case, output_dir)
+    plot_results2(m, batt, case, output_dir, da)
+    plot_binding_constraints2(m, da, case, output_dir)
     print(f"{case.case_name}: {pyo.value(m.Profit):.2f} EUR")
 
 
@@ -85,7 +91,26 @@ def main():
     # Run the selected battery cases
     for case in cases:
         if case.run_case:
-            run_case(case, batt, da, hydro_schedule, grid)
+            run_case(case, batt, da, hydro_schedule, grid, hydro, inflow)
+
+
+    plot_hydro_comparison(
+        fixed_file=(
+            PROJECT_DIR
+            / "results"
+            / "DA_FCR_N_MFRR_EAM_FIXEDHYDRO_DASOC"
+            / "results.xlsx"
+        ),
+        coopt_file=(
+            PROJECT_DIR
+            / "results"
+            / "DA_FCR_N_MFRR_EAM_COOPT_HYDRO_DASOC"
+            / "results.xlsx"
+        ),
+        output_dir=PROJECT_DIR / "results" / "Comparison",
+        export_limit=grid.P_export_max,
+        import_limit=grid.P_import_max,
+    )
 
 
 if __name__ == "__main__":

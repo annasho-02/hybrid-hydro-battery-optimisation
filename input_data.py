@@ -38,6 +38,9 @@ class CaseSettings:
     fcr_market_share: float
     hydro_mode: str
     include_grid_limits: bool
+    include_mfrr_eam: bool
+    mfrr_market_share: float
+    enforce_da_soc: bool
 
 
 # Store hydro parameters
@@ -77,8 +80,7 @@ def load_cases(path):
     """Read case settings from Excel."""
     df = pd.read_excel(
         path,
-        sheet_name="Cases",
-        usecols="A:K"
+        sheet_name="Cases"
     ).dropna(how="all")
 
     cases = []
@@ -87,10 +89,10 @@ def load_cases(path):
 
         hydro_mode = str(row["hydro_mode"]).strip().lower()
 
-        if hydro_mode not in ("none", "fixed"):
+        if hydro_mode not in ("none", "fixed", "cooptimized"):
             raise ValueError(
                 f"Invalid hydro_mode: {hydro_mode!r}. "
-                "Expected 'none' or 'fixed'."
+                "Expected 'none', 'fixed' or 'cooptimized'."
             )
 
         case = CaseSettings(
@@ -105,6 +107,9 @@ def load_cases(path):
             fcr_market_share=float(row["fcr_market_share"]),
             hydro_mode=hydro_mode,
             include_grid_limits=read_bool(row["include_grid_limits"], "include_grid_limits"),
+            include_mfrr_eam=read_bool(row["include_mfrr_eam"], "include_mfrr_eam"),
+            mfrr_market_share=float(row["mfrr_market_share"]),
+            enforce_da_soc=read_bool(row["enforce_da_soc"], "enforce_da_soc"),
         )
 
         cases.append(case)
@@ -267,6 +272,47 @@ def load_grid_parameters(path):
         raise ValueError("Grid capacities must be non-negative.")
 
     return grid
+
+
+
+def load_mfrr_data(path, da, include_mfrr_eam):
+    if not include_mfrr_eam:
+        return {
+            name: [0.0] * len(da)
+            for name in ("price_up", "price_down", "sa_up", "sa_down")
+        }
+
+    expected = pd.DatetimeIndex(da["timestamp_start"])
+    data = {}
+
+    for sheet, columns, names in (
+        ("mFRR Prices", "A:D", ["day", "period", "price_up", "price_down"]),
+        ("mFRR Energy Bids", "A:C,G", ["day", "period", "sa_up", "sa_down"]),
+    ):
+        df = pd.read_excel(
+            path, sheet_name=sheet, skiprows=2, header=None,
+            usecols=columns, names=names,
+        ).dropna(how="all")
+
+        start = df["period"].str.split(" - ", n=1).str[0].str.strip()
+        df["timestamp_start"] = pd.to_datetime(
+            df["day"].astype(str).str.strip() + " " + start,
+            format="%d.%m.%Y %H:%M",
+        ).dt.tz_localize("Europe/Oslo")
+
+        aligned = df.set_index("timestamp_start", verify_integrity=True)
+        aligned = aligned.reindex(expected)
+
+        for name in names[2:]:
+            values = pd.to_numeric(aligned[name], errors="raise")
+            if values.isna().any():
+                raise ValueError(f"Missing {name} data for one or more DA periods.")
+            if name.startswith("sa_") and (values < 0).any():
+                raise ValueError(f"{name} cannot contain negative volumes.")
+            data[name] = values.tolist()
+
+    return data
+
 
 
 def validate_time_step(da, case):

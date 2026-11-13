@@ -3,6 +3,79 @@ import pyomo.environ as pyo
 from input_data import BatteryParams, CaseSettings, GridParameters
 
 
+def add_hydro_components(m, hydro, inflow, delta_h):
+    """Add hydropower variables and constraints to an existing model."""
+
+    T = len(m.T)
+
+    if len(inflow) != T:
+        raise ValueError(
+            "The inflow series must have one value per model period."
+        )
+
+    # DECISION VARIABLES
+    m.p_hydro = pyo.Var(
+        m.T,
+        domain=pyo.NonNegativeReals,
+        bounds=(0, hydro.P_hydro_max),
+    )
+
+    m.v = pyo.Var(
+        m.E,
+        domain=pyo.NonNegativeReals,
+        bounds=(0, hydro.V_max),
+    )
+
+    # Spill flow [m³/s]
+    m.spill = pyo.Var(
+        m.T,
+        domain=pyo.NonNegativeReals,
+    )
+
+    # RESERVOIR BALANCE
+    def reservoir_balance_rule(m, t):
+        # Convert production [MW] to turbine flow [m³/s].
+        turbine_flow = (
+            m.p_hydro[t] / (3.6 * hydro.energy_equivalent)
+        )
+
+        # Convert flow [m³/s] to volume [million m³] per period.
+        flow_to_volume = 3600 * delta_h / 1_000_000
+
+        return (
+            m.v[t + 1]
+            == m.v[t]
+            + flow_to_volume
+            * (inflow[t] - turbine_flow - m.spill[t])
+        )
+
+    m.ReservoirBalance = pyo.Constraint(
+        m.T,
+        rule=reservoir_balance_rule,
+    )
+
+    # INITIAL AND MINIMUM TERMINAL VOLUME
+    m.InitReservoir = pyo.Constraint(
+        expr=m.v[0] == hydro.V_init
+    )
+
+    m.TerminalReservoir = pyo.Constraint(
+        expr=m.v[T] >= hydro.V_end_min
+    )
+
+    # CONSTANT PRODUCTION WITHIN EACH HOUR
+    # Assumes 15-minute periods starting on a full hour.
+    def hourly_hydro_rule(m, t):
+        if t % 4 == 0:
+            return pyo.Constraint.Skip
+
+        return m.p_hydro[t] == m.p_hydro[t - 1]
+
+    m.HourlyHydro = pyo.Constraint(
+        m.T,
+        rule=hourly_hydro_rule,
+    )
+
 
 def build_hydro_model(da_prices, hydro, inflow, delta_h):
     """Build a hydropower model for day-ahead optimisation."""
@@ -15,57 +88,15 @@ def build_hydro_model(da_prices, hydro, inflow, delta_h):
     m.T = pyo.RangeSet(0, T - 1)
     m.E = pyo.RangeSet(0, T)
 
-    # DECISION VARIABLES
-    m.p_hydro = pyo.Var(m.T, domain=pyo.NonNegativeReals, bounds=(0, hydro.P_hydro_max))
-    m.v = pyo.Var(m.E, domain=pyo.NonNegativeReals, bounds=(0, hydro.V_max))
-    m.spill = pyo.Var(m.T, domain=pyo.NonNegativeReals)
-
-
-    # CONSTRAINTS
-
-    # Reservoir balance
-    def reservoir_balance_rule(m, t):
-        # 3.6 converts flow in m³/s and energy equivalent in kWh/m³ to MW
-        turbine_flow = m.p_hydro[t] / (
-            3.6 * hydro.energy_equivalent
-        )
-
-        # 3600 converts hours to seconds; 1e6 converts m³ to million m³
-        flow_to_volume = 3600 * delta_h / 1_000_000
-
-        return (
-            m.v[t + 1]
-            == m.v[t]
-            + flow_to_volume * (
-                inflow[t] - turbine_flow - m.spill[t]
-            )
-        )
-
-    m.ReservoirBalance = pyo.Constraint(m.T, rule=reservoir_balance_rule)
-
-
-    # Initial and minimum terminal reservoir volume
-    m.InitReservoir = pyo.Constraint(
-        expr=m.v[0] == hydro.V_init
+    # HYDROPOWER VARIABLES AND CONSTRAINTS
+    add_hydro_components(
+        m,
+        hydro,
+        inflow,
+        delta_h,
     )
-
-    m.TerminalReservoir = pyo.Constraint(
-        expr=m.v[T] >= hydro.V_end_min
-    )
-
-    # Keep hydropower production constant within each hour
-    def hourly_hydro_rule(m, t):
-        if t % 4 == 0:
-            return pyo.Constraint.Skip
-
-        return m.p_hydro[t] == m.p_hydro[t - 1]
-
-    m.HourlyHydro = pyo.Constraint(m.T, rule=hourly_hydro_rule)
-
 
     # OBJECTIVE
-
-    # Maximise day-ahead revenue from hydropower
     m.Profit = pyo.Objective(
         expr=sum(
             da_prices[t] * m.p_hydro[t] * delta_h
@@ -77,7 +108,6 @@ def build_hydro_model(da_prices, hydro, inflow, delta_h):
     return m
 
 
-
 def build_model(
     da_prices: list[float],
     batt: BatteryParams,
@@ -86,6 +116,9 @@ def build_model(
     fcr_volumes: list[float],
     hydro_schedule: list[float],
     grid: GridParameters,
+    mfrr: dict[str, list[float]],
+    hydro,
+    inflow: list[float],
 ) -> pyo.ConcreteModel:
 
     T = len(da_prices)
@@ -118,21 +151,35 @@ def build_model(
     m.fcr_min_bid = pyo.Param(initialize=0.1)               # Minimum capacity offered when participating [MW]
     m.fcr_max_bid = pyo.Param(initialize=((batt.P_ch_max + batt.P_dis_max) / (2 * pyo.value(m.fcr_power_factor))))             # Power-based upper bound used to link capacity to participation [MW]
 
-    # Select hydropower production for this case
-    if case.hydro_mode == "fixed":
-        selected_hydro = hydro_schedule
+
+    # Hydropower production
+    if case.hydro_mode in ("fixed", "cooptimized"):
+        add_hydro_components(
+            m,
+            hydro,
+            inflow,
+            case.delta_h,
+        )
+
+        # Only the reference case uses a fixed production schedule.
+        if case.hydro_mode == "fixed":
+            for t in m.T:
+                m.p_hydro[t].fix(hydro_schedule[t])
+
     elif case.hydro_mode == "none":
-        selected_hydro = [0.0] * T
+        m.p_hydro = pyo.Var(
+            m.T,
+            domain=pyo.NonNegativeReals,
+        )
+
+        for t in m.T:
+            m.p_hydro[t].fix(0.0)
+
     else:
         raise ValueError(
             f"Unsupported hydro_mode: {case.hydro_mode!r}"
         )
 
-    m.p_hydro_fixed = pyo.Param(
-        m.T,
-        initialize=dict(enumerate(selected_hydro)),
-        within=pyo.NonNegativeReals,
-    )
 
     # Shared grid connection capacities [MW]
     m.P_export_max = pyo.Param(
@@ -144,6 +191,58 @@ def build_model(
         initialize=grid.P_import_max,
         within=pyo.NonNegativeReals,
     )
+
+    # ------------------------
+
+    #mFRR EAM parameters
+
+    m.mfrr_market_share = pyo.Param(
+        initialize=case.mfrr_market_share, within=pyo.UnitInterval
+    )
+    m.mfrr_min_bid = pyo.Param(initialize=1.0)
+    m.MFRRDirection = pyo.Set(initialize=("up", "down"))
+
+    m.lambda_MFRR = pyo.Param(
+        m.T, m.MFRRDirection,
+        initialize=lambda m, t, d: mfrr[f"price_{d}"][t],
+        within=pyo.Reals,
+    )
+    m.MFRRVolume = pyo.Param(
+        m.T, m.MFRRDirection,
+        initialize=lambda m, t, d: mfrr[f"sa_{d}"][t],
+        within=pyo.NonNegativeReals,
+    )
+    m.MFRRLimit = pyo.Param(
+        m.T, m.MFRRDirection,
+        initialize=lambda m, t, d: min(
+            pyo.value(m.mfrr_market_share * m.MFRRVolume[t, d]),
+            batt.P_ch_max + batt.P_dis_max,
+        ),
+        within=pyo.NonNegativeReals,
+    )
+
+    m.p_MFRR = pyo.Var(m.T, m.MFRRDirection, domain=pyo.NonNegativeReals)
+    m.y_MFRR = pyo.Var(m.T, m.MFRRDirection, domain=pyo.Binary)
+
+    if case.include_mfrr_eam:
+        m.MFRRMinimumBid = pyo.Constraint(
+            m.T, m.MFRRDirection,
+            rule=lambda m, t, d: m.p_MFRR[t, d] >= m.mfrr_min_bid * m.y_MFRR[t, d],
+        )
+        m.MFRRParticipation = pyo.Constraint(
+            m.T, m.MFRRDirection,
+            rule=lambda m, t, d: m.p_MFRR[t, d] <= m.MFRRLimit[t, d] * m.y_MFRR[t, d],
+        )
+        m.MFRROneDirection = pyo.Constraint(
+            m.T,
+            rule=lambda m, t: m.y_MFRR[t, "up"] + m.y_MFRR[t, "down"] <= 1,
+        )
+    else:
+        for t, d in m.p_MFRR:
+            m.p_MFRR[t, d].fix(0)
+            m.y_MFRR[t, d].fix(0)
+
+    # ------------------------
 
 
     #Decision variables
@@ -166,23 +265,31 @@ def build_model(
     if not case.include_da:
         for t in m.T:
             m.p_DA[t].fix(0)
-            m.p_ch[t].fix(0)
-            m.p_dis[t].fix(0)
+
+            if not case.include_mfrr_eam:
+                m.p_ch[t].fix(0)
+                m.p_dis[t].fix(0)
 
 
     # CONSTRAINTS
 
-    # DA schedule equals net battery power
+    # Actual battery power after mFRR activation
+    m.p_battery_actual = pyo.Expression(
+        m.T,
+        rule=lambda m, t: (
+            m.p_DA[t] + m.p_MFRR[t, "up"] - m.p_MFRR[t, "down"]
+        ),
+    )
+
     def power_link_rule(m, t):
-        return m.p_DA[t] == m.p_dis[t] - m.p_ch[t]
+        return m.p_dis[t] - m.p_ch[t] == m.p_battery_actual[t]
 
     m.PowerLink = pyo.Constraint(m.T, rule=power_link_rule)
 
-
-    # Combined scheduled power at the grid connection [MW]
+    # Actual power at the shared grid connection
     m.p_grid = pyo.Expression(
         m.T,
-        rule=lambda m, t: m.p_hydro_fixed[t] + m.p_DA[t],
+        rule=lambda m, t: m.p_hydro[t] + m.p_battery_actual[t],
     )
 
 
@@ -235,6 +342,48 @@ def build_model(
     m.TerminalSOC = pyo.Constraint(expr=m.e[T] == batt.e_init)
 
 
+    # DA SOC
+    if case.enforce_da_soc:
+        # Split the DA schedule into charging and discharging.
+        m.p_ch_DA = pyo.Var(m.T, bounds=(0, batt.P_ch_max))
+        m.p_dis_DA = pyo.Var(m.T, bounds=(0, batt.P_dis_max))
+        m.u_DA = pyo.Var(m.T, domain=pyo.Binary)
+
+        m.DAPowerLink = pyo.Constraint(
+            m.T,
+            rule=lambda m, t: (
+                m.p_DA[t] == m.p_dis_DA[t] - m.p_ch_DA[t]
+            ),
+        )
+
+        # Allow only charging or discharging in each DA period.
+        m.DANoSimCh = pyo.Constraint(
+            m.T,
+            rule=lambda m, t: m.p_ch_DA[t] <= batt.P_ch_max * m.u_DA[t],
+        )
+        m.DANoSimDis = pyo.Constraint(
+            m.T,
+            rule=lambda m, t: m.p_dis_DA[t] <= batt.P_dis_max * (1 - m.u_DA[t]),
+        )
+
+        # Track stored energy when following only the DA schedule.
+        m.e_DA = pyo.Var(m.E, bounds=(batt.E_min, batt.E_max))
+        m.e_DA[0].fix(batt.e_init)
+
+        def da_energy_balance_rule(m, t):
+            return (
+                m.e_DA[t + 1]
+                == m.e_DA[t]
+                + batt.eta_ch * m.p_ch_DA[t] * m.delta_h
+                - m.p_dis_DA[t] * m.delta_h / batt.eta_dis
+            )
+
+        m.DASOC = pyo.Constraint(m.T, rule=da_energy_balance_rule)
+
+        # Use the same end-of-day energy target as in the reference case.
+        m.e_DA[T].fix(batt.e_init)
+
+
     # ------------------------------------------
     # FCR-N CONSTRAINTS
 
@@ -256,6 +405,25 @@ def build_model(
 
     m.FCRUpPower = pyo.Constraint(m.T, rule=fcr_up_power_rule)
     m.FCRDownPower = pyo.Constraint(m.T, rule=fcr_down_power_rule)
+
+
+    # Keep enough power available for FCR-N during mFRR activation
+    if case.include_mfrr_eam:
+        m.FCRUpPowerActual = pyo.Constraint(
+            m.T,
+            rule=lambda m, t: (
+                m.fcr_power_factor * m.r_FCR[t // 4]
+                <= batt.P_dis_max - m.p_battery_actual[t]
+            ),
+        )
+
+        m.FCRDownPowerActual = pyo.Constraint(
+            m.T,
+            rule=lambda m, t: (
+                m.fcr_power_factor * m.r_FCR[t // 4]
+                <= m.p_battery_actual[t] + batt.P_ch_max
+            ),
+        )
 
 
     # Reserve energy for upward regulation
@@ -280,6 +448,34 @@ def build_model(
 
     m.FCRUpEnergy = pyo.Constraint(m.T, [0, 1], rule=fcr_up_energy_rule)
     m.FCRDownEnergy = pyo.Constraint(m.T, [0, 1], rule=fcr_down_energy_rule)
+
+
+    # Keep enough energy and storage space for FCR-N along the DA schedule
+    if case.enforce_da_soc:
+        def fcr_up_energy_da_rule(m, t, offset):
+            h = t // 4
+            k = t + offset
+
+            required = m.r_FCR[h] * m.fcr_energy_hours / batt.eta_dis
+            available = m.e_DA[k] - batt.E_min
+
+            return required <= available
+
+        def fcr_down_energy_da_rule(m, t, offset):
+            h = t // 4
+            k = t + offset
+
+            required = batt.eta_ch * m.r_FCR[h] * m.fcr_energy_hours
+            available = batt.E_max - m.e_DA[k]
+
+            return required <= available
+
+        m.FCRUpEnergyDA = pyo.Constraint(
+            m.T, [0, 1], rule=fcr_up_energy_da_rule
+        )
+        m.FCRDownEnergyDA = pyo.Constraint(
+            m.T, [0, 1], rule=fcr_down_energy_da_rule
+        )
 
 
     # Minimum capacity when participating
@@ -309,37 +505,50 @@ def build_model(
 
     # GRID CONSTRAINTS
 
-    # Shared export capacity, including upward reserve margin
+    # Check the export limit with room for FCR-N up
     def grid_export_rule(m, t):
         h = t // 4
         reserve_margin = m.fcr_power_factor * m.r_FCR[h]
 
-        return (
-            m.p_grid[t] + reserve_margin
-            <= m.P_export_max
-        )
+        return m.p_grid[t] + reserve_margin <= m.P_export_max
 
-
-    # Shared import capacity, including downward reserve margin
+    # Check the import limit with room for FCR-N down
     def grid_import_rule(m, t):
         h = t // 4
         reserve_margin = m.fcr_power_factor * m.r_FCR[h]
 
-        return (
-            m.p_grid[t] - reserve_margin
-            >= -m.P_import_max
-        )
+        return m.p_grid[t] - reserve_margin >= -m.P_import_max
+
+    # Check the export limit for the DA schedule
+    def grid_export_baseline_rule(m, t):
+        h = t // 4
+        reserve_margin = m.fcr_power_factor * m.r_FCR[h]
+        planned_grid_power = m.p_hydro[t] + m.p_DA[t]
+
+        return planned_grid_power + reserve_margin <= m.P_export_max
+
+    # Check the import limit for the DA schedule
+    def grid_import_baseline_rule(m, t):
+        h = t // 4
+        reserve_margin = m.fcr_power_factor * m.r_FCR[h]
+        planned_grid_power = m.p_hydro[t] + m.p_DA[t]
+
+        return planned_grid_power - reserve_margin >= -m.P_import_max
 
     if case.include_grid_limits:
-        m.GridExport = pyo.Constraint(
-            m.T, rule=grid_export_rule
-        )
-        m.GridImport = pyo.Constraint(
-            m.T, rule=grid_import_rule
-        )
+        m.GridExport = pyo.Constraint(m.T, rule=grid_export_rule)
+        m.GridImport = pyo.Constraint(m.T, rule=grid_import_rule)
 
+        # With mFRR enabled, check the DA schedule as well
+        if case.include_mfrr_eam:
+            m.GridExportBaseline = pyo.Constraint(
+                m.T, rule=grid_export_baseline_rule
+            )
+            m.GridImportBaseline = pyo.Constraint(
+                m.T, rule=grid_import_baseline_rule
+            )
 
-     # ------------------------------------------
+    # ------------------------------------------
 
 
     # REVENUE AND COSTS
@@ -352,10 +561,10 @@ def build_model(
         )
     )
 
-    # DA revenue from the fixed hydropower schedule [EUR]
+    # DA revenue from hydropower [EUR]
     m.HydroDARevenue = pyo.Expression(
         expr=sum(
-            m.lambda_DA[t] * m.p_hydro_fixed[t] * m.delta_h
+            m.lambda_DA[t] * m.p_hydro[t] * m.delta_h
             for t in m.T
         )
     )
@@ -390,6 +599,17 @@ def build_model(
         )
     )
 
+    # Net payment for activated mFRR energy
+    m.MFRRRevenue = pyo.Expression(
+        expr=sum(
+            (
+                m.lambda_MFRR[t, "up"] * m.p_MFRR[t, "up"]
+                - m.lambda_MFRR[t, "down"] * m.p_MFRR[t, "down"]
+            ) * m.delta_h
+            for t in m.T
+        )
+    )
+
 
     # OBJECTIVE
 
@@ -397,6 +617,7 @@ def build_model(
     m.BatteryProfit = pyo.Expression(
         expr=m.DARevenue
         + m.FCRRevenue
+        + m.MFRRRevenue
         - m.GridCost
         - m.DegradationCost
     )
@@ -416,7 +637,7 @@ def build_model(
 
 
 
-def solve_model(m, solver_name="gurobi_direct", tee=False):
+def solve_model(m, solver_name="appsi_highs", tee=False):
     """Solve the model and check that the solution is optimal."""
     solver = pyo.SolverFactory(solver_name)
     result = solver.solve(m, tee=tee, load_solutions=False)
@@ -433,7 +654,7 @@ def solve_model(m, solver_name="gurobi_direct", tee=False):
 
 
 # Dual values are calculated while keeping the binary decisions fixed.
-def solve_dual_model(m, solver_name="gurobi_direct", tee=False):
+def solve_dual_model(m, solver_name="appsi_highs", tee=False):
     """Calculate dual values by fixing integer variables at their optimal values."""
     lp = m.clone()
 
