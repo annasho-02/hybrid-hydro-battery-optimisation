@@ -293,6 +293,20 @@ def build_model(
     )
 
 
+    # Net grid import [MW].
+    m.p_grid_import = pyo.Var(
+        m.T,
+        domain=pyo.NonNegativeReals,
+    )
+
+    m.GridImportDefinition = pyo.Constraint(
+        m.T,
+        rule=lambda m, t: (
+            m.p_grid_import[t] >= -m.p_grid[t]
+        ),
+    )
+
+
     # Battery energy balance
     def energy_balance_rule(m, t):
         return (
@@ -575,10 +589,10 @@ def build_model(
     )
 
 
-    # Grid tariff applies only to charging energy drawn from the grid.
+    # Simplified energy charge on net grid imports.
     m.GridCost = pyo.Expression(
         expr=sum(
-            m.grid_tariff * m.p_ch[t] * m.delta_h
+            m.grid_tariff * m.p_grid_import[t] * m.delta_h
             for t in m.T
         )
     )

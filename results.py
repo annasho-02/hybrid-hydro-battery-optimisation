@@ -33,6 +33,7 @@ def collect_results(m, da, batt, case):
             "fcr_price_eur_per_mw_h": pyo.value(m.lambda_FCR[t // 4]),
             "fcr_market_volume_mw": pyo.value(m.FCRVolume[t // 4]),
             "fcr_market_limit_mw": pyo.value(m.fcr_market_share * m.FCRVolume[t // 4]),
+            "grid_import_mw": max(0.0, -pyo.value(m.p_grid[t])),
         })
 
         if case.hydro_mode in ("fixed", "cooptimized"):
@@ -151,6 +152,7 @@ def collect_constraint_results(m, dual_model, da):
         "MFRROneDirection",
         "DAPowerLink", "DANoSimCh", "DANoSimDis", "DASOC",
         "ReservoirBalance", "HourlyHydro",
+        "GridImportDefinition",
     }
 
     hourly_constraints = {
