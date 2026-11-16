@@ -121,38 +121,129 @@ def build_model(
     inflow: list[float],
 ) -> pyo.ConcreteModel:
 
-    T = len(da_prices)
+    """
+    Build a multi-market battery optimisation model with optional hydropower.
+
+    Include DA, FCR-N and mFRR EAM participation according to the case settings.
+    Hydropower production can be fixed, cooptimised or excluded.
+
+    """
+
+    T = len(da_prices)      # Number of operating periods
 
     if len(hydro_schedule) != T:
         raise ValueError(
             "The hydropower schedule must have one value per DA period."
         )
 
+    # Create model using the case name
     m = pyo.ConcreteModel(case.case_name)
 
-    #Sets
-    m.T = pyo.RangeSet(0, T - 1)
-    m.E = pyo.RangeSet(0, T)
-    m.H = pyo.RangeSet(0, T // 4 - 1)       # Hourly FCR-N delivery periods
+
+    # ================================================================
+    # SETS
+    # ===============================================================
+
+    m.T = pyo.RangeSet(0, T - 1)       # 15-minute operating periods
+    m.E = pyo.RangeSet(0, T)           # Energy and reservoir state time points, including initial and final states
+    m.H = pyo.RangeSet(0, T // 4 - 1)  # Hourly FCR-N delivery periods
+
+    m.MFRRDirection = pyo.Set(initialize=("up", "down"))  # Upward and downward mFRR activation directions
 
 
-    #Parameters
-    m.delta_h = pyo.Param(initialize=case.delta_h)
-    m.delta_fcr = pyo.Param(initialize=1.0)
-    m.lambda_DA = pyo.Param(m.T, initialize=dict(enumerate(da_prices)), within=pyo.Reals)
-    m.lambda_FCR = pyo.Param(m.H, initialize=dict(enumerate(fcr_prices)),within=pyo.Reals)
-    m.grid_tariff = pyo.Param(initialize=batt.grid_tariff if case.include_grid_tariff else 0)
-    m.degr_cost = pyo.Param(initialize=batt.degr_cost_per_mwh if case.include_degradation else 0)
+    # ================================================================
+    # PARAMETERS
+    # ================================================================
+
+    #General
+    m.delta_h = pyo.Param(initialize=case.delta_h)      # Time-step duration [h]
+
+    #Battery
+    m.degr_cost = pyo.Param(initialize=batt.degr_cost_per_mwh if case.include_degradation else 0)       # Degradation cost per MWh charged or discharged [EUR/MWh]
+
+    #Grid
+    m.grid_tariff = pyo.Param(initialize=grid.grid_tariff if case.include_grid_tariff else 0)           # Energy charge on net grid imports [EUR/MWh]
+    m.P_export_max = pyo.Param(initialize=grid.P_export_max, within=pyo.NonNegativeReals)               # Shared grid export capacity [MW]
+    m.P_import_max = pyo.Param(initialize=grid.P_import_max, within=pyo.NonNegativeReals)               # Shared grid import capacity [MW]
+
+    #Day-ahead
+    m.lambda_DA = pyo.Param(m.T, initialize=dict(enumerate(da_prices)), within=pyo.Reals)               # DA electricity price [EUR/MWh]
+
+    #FCR-N
+    m.delta_fcr = pyo.Param(initialize=1.0)         # Delivery period duration [h]
+    m.lambda_FCR = pyo.Param(m.H, initialize=dict(enumerate(fcr_prices)),within=pyo.Reals)                  # FCR-N capacityprice [EUR/MWh]
     m.FCRVolume = pyo.Param(m.H, initialize=dict(enumerate(fcr_volumes)), within=pyo.NonNegativeReals)      # Historical FCR-N market volume per hour [MW]
-    m.fcr_market_share = pyo.Param(initialize=case.fcr_market_share, within=pyo.UnitInterval)       # Maximum assumed share of the historical market volume
+    m.fcr_market_share = pyo.Param(initialize=case.fcr_market_share, within=pyo.UnitInterval)               # Maximum assumed share of the historical market volume
+    m.fcr_power_factor = pyo.Param(initialize=1.34)                                                         # Power reserved in each direction per MW of FCR-N capacity
+    m.fcr_energy_hours = pyo.Param(initialize=1.0)                                                          # Required full-delivery duration in each direction [h]
+    m.fcr_min_bid = pyo.Param(initialize=0.1)                                                               # Minimum capacity offered when participating [MW]
+    m.fcr_max_bid = pyo.Param(initialize=((batt.P_ch_max + batt.P_dis_max) / (2 * pyo.value(m.fcr_power_factor))))      # Power-based upper bound on FCR-N capacity [MW]
 
-    m.fcr_power_factor = pyo.Param(initialize=1.34)         # Power reserved in each direction per MW of FCR-N capacity
-    m.fcr_energy_hours = pyo.Param(initialize=1.0)          # Required full-delivery duration in each direction [h]
-    m.fcr_min_bid = pyo.Param(initialize=0.1)               # Minimum capacity offered when participating [MW]
-    m.fcr_max_bid = pyo.Param(initialize=((batt.P_ch_max + batt.P_dis_max) / (2 * pyo.value(m.fcr_power_factor))))             # Power-based upper bound used to link capacity to participation [MW]
+    #mFRR EAM
+    m.mfrr_market_share = pyo.Param(initialize=case.mfrr_market_share, within=pyo.UnitInterval)             # Maximum assumed share of historical activation volume
+    m.mfrr_min_bid = pyo.Param(initialize=1.0)                                  # Minimum activated power when participating [MW]
+    
+    m.lambda_MFRR = pyo.Param(          # Activation price in each direction [EUR/MWh]
+        m.T, m.MFRRDirection,
+        initialize=lambda m, t, d: mfrr[f"price_{d}"][t],
+        within=pyo.Reals,
+    )
+    
+    m.MFRRVolume = pyo.Param(           # Historical activation volume in each direction [MW]
+        m.T, m.MFRRDirection,
+        initialize=lambda m, t, d: mfrr[f"sa_{d}"][t],
+        within=pyo.NonNegativeReals,
+    )
+    
+    m.MFRRLimit = pyo.Param(            # Activation upper bound based on market share and battery power [MW]
+        m.T, m.MFRRDirection,
+        initialize=lambda m, t, d: min(
+            pyo.value(m.mfrr_market_share * m.MFRRVolume[t, d]),
+            batt.P_ch_max + batt.P_dis_max,
+        ),
+        within=pyo.NonNegativeReals,
+    )
 
 
-    # Hydropower production
+    # ================================================================
+    # DECISION VARIABLES
+    # ================================================================
+
+    #Battery
+    m.p_ch = pyo.Var(m.T, domain=pyo.NonNegativeReals)                      # Charging power [MW]
+    m.p_dis = pyo.Var(m.T, domain=pyo.NonNegativeReals)                     # Discharging power [MW]
+    m.e = pyo.Var(m.E, domain=pyo.Reals)                                    # Stored energy [MWh]
+    if case.prevent_simultaneous:
+        m.u = pyo.Var(m.T, domain=pyo.Binary)                               # 1: discharging allowed, 0: charging allowed
+
+    #Grid
+    m.p_grid_import = pyo.Var(m.T, domain=pyo.NonNegativeReals)             # Net grid import used to calculate grid cost [MW]
+
+    #Day-ahead
+    m.p_DA = pyo.Var(m.T, domain=pyo.Reals)                                 # Battery DA schedule: positive = sale, negative = purchase [MW]
+    
+    if case.enforce_da_soc:     # Variables for the DA-only schedule
+        m.p_ch_DA = pyo.Var(m.T, bounds=(0, batt.P_ch_max))
+        m.p_dis_DA = pyo.Var(m.T, bounds=(0, batt.P_dis_max))
+        m.u_DA = pyo.Var(m.T, domain=pyo.Binary)
+        m.e_DA = pyo.Var(m.E, bounds=(batt.E_min, batt.E_max))
+
+    #FCR-N
+    m.r_FCR = pyo.Var(m.H, domain=pyo.NonNegativeReals)                     # Symmetric FCR-N capacity offered in each hour [MW]
+    m.y_FCR = pyo.Var(m.H, domain=pyo.Binary)                               # 1: participate in FCR-N, 0: do not participate
+
+    #mFRR EAM
+    m.p_MFRR = pyo.Var(m.T, m.MFRRDirection, domain=pyo.NonNegativeReals)   # Activated mFRR power in each direction [MW]
+    m.y_MFRR = pyo.Var(m.T, m.MFRRDirection, domain=pyo.Binary)             # 1: participation in this direction, 0: no participation
+
+
+    # ================================================================
+    # HYDROPOWER: VARIABLES, CONSTRAINTS AND CASE SETTINGS
+    # ================================================================
+
+    # Kept together because add_hydro_components() adds both variables and constraints.
+
+    # Add hydropower variables and constraints for fixed or cooptimized operation.
     if case.hydro_mode in ("fixed", "cooptimized"):
         add_hydro_components(
             m,
@@ -161,12 +252,13 @@ def build_model(
             case.delta_h,
         )
 
-        # Only the reference case uses a fixed production schedule.
+        # Fix production to the input schedule; otherwise optimise it jointly with the battery.
         if case.hydro_mode == "fixed":
             for t in m.T:
                 m.p_hydro[t].fix(hydro_schedule[t])
 
     elif case.hydro_mode == "none":
+        # Set hydropower production to zero for battery-only operation.
         m.p_hydro = pyo.Var(
             m.T,
             domain=pyo.NonNegativeReals,
@@ -181,79 +273,9 @@ def build_model(
         )
 
 
-    # Shared grid connection capacities [MW]
-    m.P_export_max = pyo.Param(
-        initialize=grid.P_export_max,
-        within=pyo.NonNegativeReals,
-    )
-
-    m.P_import_max = pyo.Param(
-        initialize=grid.P_import_max,
-        within=pyo.NonNegativeReals,
-    )
-
-    # ------------------------
-
-    #mFRR EAM parameters
-
-    m.mfrr_market_share = pyo.Param(
-        initialize=case.mfrr_market_share, within=pyo.UnitInterval
-    )
-    m.mfrr_min_bid = pyo.Param(initialize=1.0)
-    m.MFRRDirection = pyo.Set(initialize=("up", "down"))
-
-    m.lambda_MFRR = pyo.Param(
-        m.T, m.MFRRDirection,
-        initialize=lambda m, t, d: mfrr[f"price_{d}"][t],
-        within=pyo.Reals,
-    )
-    m.MFRRVolume = pyo.Param(
-        m.T, m.MFRRDirection,
-        initialize=lambda m, t, d: mfrr[f"sa_{d}"][t],
-        within=pyo.NonNegativeReals,
-    )
-    m.MFRRLimit = pyo.Param(
-        m.T, m.MFRRDirection,
-        initialize=lambda m, t, d: min(
-            pyo.value(m.mfrr_market_share * m.MFRRVolume[t, d]),
-            batt.P_ch_max + batt.P_dis_max,
-        ),
-        within=pyo.NonNegativeReals,
-    )
-
-    m.p_MFRR = pyo.Var(m.T, m.MFRRDirection, domain=pyo.NonNegativeReals)
-    m.y_MFRR = pyo.Var(m.T, m.MFRRDirection, domain=pyo.Binary)
-
-    if case.include_mfrr_eam:
-        m.MFRRMinimumBid = pyo.Constraint(
-            m.T, m.MFRRDirection,
-            rule=lambda m, t, d: m.p_MFRR[t, d] >= m.mfrr_min_bid * m.y_MFRR[t, d],
-        )
-        m.MFRRParticipation = pyo.Constraint(
-            m.T, m.MFRRDirection,
-            rule=lambda m, t, d: m.p_MFRR[t, d] <= m.MFRRLimit[t, d] * m.y_MFRR[t, d],
-        )
-        m.MFRROneDirection = pyo.Constraint(
-            m.T,
-            rule=lambda m, t: m.y_MFRR[t, "up"] + m.y_MFRR[t, "down"] <= 1,
-        )
-    else:
-        for t, d in m.p_MFRR:
-            m.p_MFRR[t, d].fix(0)
-            m.y_MFRR[t, d].fix(0)
-
-    # ------------------------
-
-
-    #Decision variables
-    m.p_DA = pyo.Var(m.T, domain=pyo.Reals)
-    m.p_ch = pyo.Var(m.T, domain=pyo.NonNegativeReals)
-    m.p_dis = pyo.Var(m.T, domain=pyo.NonNegativeReals)
-    m.e = pyo.Var(m.E, domain=pyo.Reals)
-
-    m.r_FCR = pyo.Var(m.H, domain=pyo.NonNegativeReals)     # Symmetric FCR-N capacity offered in each hour [MW]
-    m.y_FCR = pyo.Var(m.H, domain=pyo.Binary)               # 1: participate in FCR-N, 0: do not participate
-
+    # ================================================================
+    # VARIABLE FIXING AND CASE SETTINGS
+    # ================================================================
 
     # Disable FCR-N participation when not included
     if not case.include_fcr_n:
@@ -270,8 +292,23 @@ def build_model(
                 m.p_ch[t].fix(0)
                 m.p_dis[t].fix(0)
 
+    # Disable mFRR EAM participation when not included.
+    if not case.include_mfrr_eam:
+        for t, d in m.p_MFRR:
+            m.p_MFRR[t, d].fix(0)
+            m.y_MFRR[t, d].fix(0)
 
-    # CONSTRAINTS
+    # Initial and terminal energy for the optional DA schedule.
+    if case.enforce_da_soc:
+        m.e_DA[0].fix(batt.e_init)
+        m.e_DA[T].fix(batt.e_init)
+
+
+    # ================================================================
+    # OPERATIONAL EXPRESSIONS
+    # ================================================================
+
+    #Battery
 
     # Actual battery power after mFRR activation
     m.p_battery_actual = pyo.Expression(
@@ -281,10 +318,7 @@ def build_model(
         ),
     )
 
-    def power_link_rule(m, t):
-        return m.p_dis[t] - m.p_ch[t] == m.p_battery_actual[t]
-
-    m.PowerLink = pyo.Constraint(m.T, rule=power_link_rule)
+    #Shared grid connection
 
     # Actual power at the shared grid connection
     m.p_grid = pyo.Expression(
@@ -293,18 +327,16 @@ def build_model(
     )
 
 
-    # Net grid import [MW].
-    m.p_grid_import = pyo.Var(
-        m.T,
-        domain=pyo.NonNegativeReals,
-    )
+    # ================================================================
+    # CONSTRAINTS
+    # ================================================================
 
-    m.GridImportDefinition = pyo.Constraint(
-        m.T,
-        rule=lambda m, t: (
-            m.p_grid_import[t] >= -m.p_grid[t]
-        ),
-    )
+    # BATTERY CONSTRAINTS
+
+    def power_link_rule(m, t):
+        return m.p_dis[t] - m.p_ch[t] == m.p_battery_actual[t]
+
+    m.PowerLink = pyo.Constraint(m.T, rule=power_link_rule)
 
 
     # Battery energy balance
@@ -339,8 +371,6 @@ def build_model(
 
     # Optional: prevent simultaneous charging and discharging
     if case.prevent_simultaneous:
-        m.u = pyo.Var(m.T, domain=pyo.Binary)
-
         def no_sim_charging_rule(m, t):
             return m.p_ch[t] <= batt.P_ch_max * (1 - m.u[t])
 
@@ -350,18 +380,16 @@ def build_model(
         m.NoSimCh = pyo.Constraint(m.T, rule=no_sim_charging_rule)
         m.NoSimDis = pyo.Constraint(m.T, rule=no_sim_discharging_rule)
 
-
     # Initial and terminal energy
     m.InitSOC = pyo.Constraint(expr=m.e[0] == batt.e_init)
     m.TerminalSOC = pyo.Constraint(expr=m.e[T] == batt.e_init)
 
 
-    # DA SOC
+    # ------------------------------------------
+
+    # DAY-AHEAD SCHEDULE FEASIBILITY CONSTRAINTS
+
     if case.enforce_da_soc:
-        # Split the DA schedule into charging and discharging.
-        m.p_ch_DA = pyo.Var(m.T, bounds=(0, batt.P_ch_max))
-        m.p_dis_DA = pyo.Var(m.T, bounds=(0, batt.P_dis_max))
-        m.u_DA = pyo.Var(m.T, domain=pyo.Binary)
 
         m.DAPowerLink = pyo.Constraint(
             m.T,
@@ -381,9 +409,6 @@ def build_model(
         )
 
         # Track stored energy when following only the DA schedule.
-        m.e_DA = pyo.Var(m.E, bounds=(batt.E_min, batt.E_max))
-        m.e_DA[0].fix(batt.e_init)
-
         def da_energy_balance_rule(m, t):
             return (
                 m.e_DA[t + 1]
@@ -394,11 +419,9 @@ def build_model(
 
         m.DASOC = pyo.Constraint(m.T, rule=da_energy_balance_rule)
 
-        # Use the same end-of-day energy target as in the reference case.
-        m.e_DA[T].fix(batt.e_init)
-
 
     # ------------------------------------------
+
     # FCR-N CONSTRAINTS
 
     # Reserve power for upward regulation
@@ -504,7 +527,6 @@ def build_model(
     m.FCRParticipation = pyo.Constraint(m.H, rule=fcr_participation_rule)
 
 
-
     # Limit accepted FCR-N capacity to a share of market volume
     def fcr_market_volume_rule(m, h):
         return (
@@ -517,7 +539,33 @@ def build_model(
 
     # ------------------------------------------
 
+    # mFRR EAM CONSTRAINS
+
+    if case.include_mfrr_eam:
+        m.MFRRMinimumBid = pyo.Constraint(
+            m.T, m.MFRRDirection,
+            rule=lambda m, t, d: m.p_MFRR[t, d] >= m.mfrr_min_bid * m.y_MFRR[t, d],
+        )
+        m.MFRRParticipation = pyo.Constraint(
+            m.T, m.MFRRDirection,
+            rule=lambda m, t, d: m.p_MFRR[t, d] <= m.MFRRLimit[t, d] * m.y_MFRR[t, d],
+        )
+        m.MFRROneDirection = pyo.Constraint(
+            m.T,
+            rule=lambda m, t: m.y_MFRR[t, "up"] + m.y_MFRR[t, "down"] <= 1,
+        )
+
+
+    # ------------------------------------------
+
     # GRID CONSTRAINTS
+
+    m.GridImportDefinition = pyo.Constraint(
+        m.T,
+        rule=lambda m, t: (
+            m.p_grid_import[t] >= -m.p_grid[t]
+        ),
+    )
 
     # Check the export limit with room for FCR-N up
     def grid_export_rule(m, t):
@@ -562,45 +610,17 @@ def build_model(
                 m.T, rule=grid_import_baseline_rule
             )
 
-    # ------------------------------------------
 
+    # ================================================================
+    # REVENUE AND COST EXPRESSIONS
+    # ================================================================
 
-    # REVENUE AND COSTS
+    # BATTERY MARKET REVENUES
 
     # Battery revenue from day-ahead market, including both charging and discharging.
     m.DARevenue = pyo.Expression(
         expr=sum(
             m.lambda_DA[t] * m.p_DA[t] * m.delta_h
-            for t in m.T
-        )
-    )
-
-    # DA revenue from hydropower [EUR]
-    m.HydroDARevenue = pyo.Expression(
-        expr=sum(
-            m.lambda_DA[t] * m.p_hydro[t] * m.delta_h
-            for t in m.T
-        )
-    )
-
-    # Combined DA revenue from battery and hydropower [EUR]
-    m.TotalDARevenue = pyo.Expression(
-        expr=m.DARevenue + m.HydroDARevenue
-    )
-
-
-    # Simplified energy charge on net grid imports.
-    m.GridCost = pyo.Expression(
-        expr=sum(
-            m.grid_tariff * m.p_grid_import[t] * m.delta_h
-            for t in m.T
-        )
-    )
-
-    # Degradation cost applies to both charging and discharging throughput
-    m.DegradationCost = pyo.Expression(
-        expr=sum(
-            m.degr_cost * (m.p_ch[t] + m.p_dis[t]) * m.delta_h
             for t in m.T
         )
     )
@@ -625,7 +645,47 @@ def build_model(
     )
 
 
-    # OBJECTIVE
+    # HYDROPOWER AND TOTAL DAY-AHEAD REVENUE
+    
+    # DA revenue from hydropower [EUR]
+    m.HydroDARevenue = pyo.Expression(
+        expr=sum(
+            m.lambda_DA[t] * m.p_hydro[t] * m.delta_h
+            for t in m.T
+        )
+    )
+
+    # Combined DA revenue from battery and hydropower [EUR]
+    m.TotalDARevenue = pyo.Expression(
+        expr=m.DARevenue + m.HydroDARevenue
+    )
+
+
+    # GRID COST
+
+    # Simplified energy charge on net grid imports.
+    m.GridCost = pyo.Expression(
+        expr=sum(
+            m.grid_tariff * m.p_grid_import[t] * m.delta_h
+            for t in m.T
+        )
+    )
+
+
+    #BATTERY DEGRADATION COST
+
+    # Degradation cost applies to both charging and discharging throughput
+    m.DegradationCost = pyo.Expression(
+        expr=sum(
+            m.degr_cost * (m.p_ch[t] + m.p_dis[t]) * m.delta_h
+            for t in m.T
+        )
+    )
+
+
+    # ================================================================
+    # PROFIT EXPRESSIONS
+    # ================================================================
 
     # Battery revenue minus battery costs [EUR]
     m.BatteryProfit = pyo.Expression(
@@ -640,6 +700,11 @@ def build_model(
     m.Profit = pyo.Expression(
         expr=m.BatteryProfit + m.HydroDARevenue
     )
+
+
+    # ================================================================
+    # OBJECTIVE
+    # ================================================================
 
     m.Obj = pyo.Objective(
         expr=m.Profit,
@@ -687,3 +752,10 @@ def solve_dual_model(m, solver_name="appsi_highs", tee=False):
     solve_model(lp, solver_name=solver_name, tee=tee)
 
     return lp
+
+
+
+
+
+
+

@@ -20,7 +20,6 @@ class BatteryParams:
     eta_dis: float
 
     # Costs [EUR/MWh]
-    grid_tariff: float        # Assumed to apply only to charging energy drawn from the grid.
     degr_cost_per_mwh: float
 
 
@@ -59,6 +58,7 @@ class HydroParameters:
 class GridParameters:
     P_export_max: float  # Maximum export to the grid [MW]
     P_import_max: float  # Maximum import from the grid [MW]
+    grid_tariff: float        # Assumed to apply only to charging energy drawn from the grid.
 
 
 def read_bool(value, label):
@@ -137,7 +137,6 @@ def load_input_data(path):                                                  #vur
         e_init=float(values["e_init"]),
         eta_ch=float(values["eta_ch"]),
         eta_dis=float(values["eta_dis"]),
-        grid_tariff=float(values["grid_tariff"]),
         degr_cost_per_mwh=float(values["degr_cost_per_mwh"]),
     )
 
@@ -266,6 +265,7 @@ def load_grid_parameters(path):
     grid = GridParameters(
         P_export_max=float(values["P_export_max"]),
         P_import_max=float(values["P_import_max"]),
+        grid_tariff=float(values["grid_tariff"]),
     )
 
     if grid.P_export_max < 0 or grid.P_import_max < 0:
