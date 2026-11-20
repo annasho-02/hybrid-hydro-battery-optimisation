@@ -1609,3 +1609,244 @@ def plot_hydro_comparison(
         output_dir / "hydro_comparison.pdf",
     )
     plt.close(fig)
+
+
+
+
+def plot_market_conditions(da, fcr_prices, mfrr, output_dir):
+    """Plot historical market inputs, independently of operating cases."""
+    from pathlib import Path
+    import numpy as np
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    n = len(da)
+    hours = np.arange(n + 1) * 0.25
+    fcr_hours = np.arange(len(fcr_prices) + 1)
+
+    if n != 4 * len(fcr_prices):
+        raise ValueError("Expected one FCR-N price per four DA periods.")
+
+    date = da["timestamp_start"].iloc[0].strftime("%d %B %Y")
+
+    with plt.rc_context({"font.family": "serif", "font.size": 10}):
+        fig, axes = plt.subplots(
+            3, 1,
+            figsize=(10, 8),
+            sharex=True,
+            constrained_layout=True,
+        )
+
+        # Panel 1: Draw mFRR prices first
+        axes[0].stairs(
+            mfrr["price_up"],
+            hours,
+            label="mFRR up",
+            color="#0072B2",
+            linewidth=1.4,
+            zorder=2,
+            baseline=None,
+        )
+        axes[0].stairs(
+            mfrr["price_down"],
+            hours,
+            label="mFRR down",
+            color="#D55E00",
+            linestyle="--",
+            linewidth=1.4,
+            zorder=2,
+            baseline=None,
+        )
+
+        # Draw DA last so it remains visible where prices overlap
+        axes[0].stairs(
+            da["price_eur_per_mwh"].to_numpy(),
+            hours,
+            label="DA",
+            color="black",
+            linestyle=":",
+            linewidth=2.2,
+            zorder=5,
+            baseline=None,
+        )
+        axes[0].set_ylabel("Energy price [EUR/MWh]")
+        axes[0].set_title(
+            "(a) DA and mFRR energy prices",
+            loc="left",
+        )
+
+        # Panel 2: Hourly FCR-N capacity prices
+        axes[1].stairs(
+            fcr_prices,
+            fcr_hours,
+            label="FCR-N D-2",
+            color="#009E73",
+            linewidth=1.6,
+            baseline=None,
+        )
+        axes[1].set_ylabel(r"Capacity price [EUR/(MW$\cdot$h)]")
+        axes[1].set_title(
+            "(b) FCR-N capacity prices",
+            loc="left",
+        )
+
+        # Panel 3: Historical scheduled activation in NO3
+        # Both directions are positive magnitudes, shown side by side.
+        axes[2].bar(
+            hours[:-1] + 0.0625,
+            mfrr["sa_up"],
+            width=0.12,
+            label="Upward activation",
+            color="#0072B2",
+        )
+        axes[2].bar(
+            hours[:-1] + 0.1875,
+            mfrr["sa_down"],
+            width=0.12,
+            label="Downward activation",
+            color="#D55E00",
+        )
+        axes[2].set_ylabel("Activated power [MW]")
+        axes[2].set_title(
+            "(c) Historical scheduled mFRR activation",
+            loc="left",
+        )
+        axes[2].set_ylim(bottom=0)
+
+        # Shared time axis
+        ticks = np.arange(0, hours[-1] + 0.001, 3)
+        axes[2].set_xticks(
+            ticks,
+            [f"{int(h):02d}:00" for h in ticks],
+        )
+        axes[2].set_xlim(0, hours[-1])
+        axes[2].set_xlabel("Time of day")
+
+        for ax in axes:
+            ax.grid(axis="y", alpha=0.25)
+            ax.set_axisbelow(True)
+            ax.margins(y=0.18)
+            ax.legend(
+                loc="upper left",
+                ncol=3,
+                frameon=False,
+            )
+
+        # Place DA first in the legend
+        handles, labels = axes[0].get_legend_handles_labels()
+        order = [2, 0, 1]
+        axes[0].legend(
+            [handles[i] for i in order],
+            [labels[i] for i in order],
+            loc="upper left",
+            ncol=3,
+            frameon=False,
+        )
+
+        fig.suptitle(f"Market conditions in NO3 — {date}")
+
+        fig.savefig(output_dir / "market_conditions.pdf")
+        fig.savefig(
+            output_dir / "market_conditions.png",
+            dpi=300,
+        )
+        plt.close(fig)
+
+
+
+def summarise_market_conditions(
+    da,
+    fcr_prices,
+    mfrr,
+    mfrr_market_share=0.10,
+    minimum_mfrr_bid=1.0,
+):
+    """Summarise market inputs before battery and grid constraints."""
+
+    data = pd.DataFrame({
+        "timestamp": da["timestamp_start"].reset_index(drop=True),
+        "da_price": da["price_eur_per_mwh"].reset_index(drop=True),
+        "price_up": mfrr["price_up"],
+        "price_down": mfrr["price_down"],
+        "sa_up": mfrr["sa_up"],
+        "sa_down": mfrr["sa_down"],
+    })
+
+    # Price differences relative to DA [EUR/MWh]
+    data["spread_up"] = data["price_up"] - data["da_price"]
+    data["spread_down"] = data["da_price"] - data["price_down"]
+
+    # Periods permitted by historical-volume and minimum-bid limits
+    tolerance = 1e-8
+    data["eligible_up"] = (
+        mfrr_market_share * data["sa_up"]
+        >= minimum_mfrr_bid - tolerance
+    )
+    data["eligible_down"] = (
+        mfrr_market_share * data["sa_down"]
+        >= minimum_mfrr_bid - tolerance
+    )
+
+    rows = []
+
+    def add(metric, value, unit):
+        rows.append({
+            "Metric": metric,
+            "Value": value,
+            "Unit": unit,
+        })
+
+    add("DA minimum price", data["da_price"].min(), "EUR/MWh")
+    add("DA maximum price", data["da_price"].max(), "EUR/MWh")
+    add("FCR-N minimum price", min(fcr_prices), "EUR/(MW h)")
+    add("FCR-N maximum price", max(fcr_prices), "EUR/(MW h)")
+    add("Total periods", len(data), "periods")
+
+    for direction, label in (
+        ("up", "Upward"),
+        ("down", "Downward"),
+    ):
+        spread = data[f"spread_{direction}"]
+        eligible = data[f"eligible_{direction}"]
+        positive_spread = spread > tolerance
+
+        # Report all periods tied for the largest spread
+        maximum = spread.max()
+        maximum_times = data.loc[
+            (spread - maximum).abs() <= tolerance,
+            "timestamp",
+        ].dt.strftime("%H:%M")
+
+        add(f"{label}: maximum price spread", maximum, "EUR/MWh")
+        add(
+            f"{label}: time of maximum spread",
+            ", ".join(maximum_times),
+            "local time",
+        )
+        add(
+            f"{label}: periods with positive spread",
+            int(positive_spread.sum()),
+            "periods",
+        )
+        add(
+            f"{label}: periods meeting volume requirement",
+            int(eligible.sum()),
+            "periods",
+        )
+        add(
+            f"{label}: periods meeting volume requirement "
+            "and having positive spread",
+            int((eligible & positive_spread).sum()),
+            "periods",
+        )
+
+    summary = pd.DataFrame(rows)
+
+    print("\nMarket conditions summary")
+    print(summary.to_string(
+        index=False,
+        float_format=lambda value: f"{value:.2f}",
+    ))
+
+    return summary

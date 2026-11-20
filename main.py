@@ -1,9 +1,9 @@
 from pathlib import Path
 import pyomo.environ as pyo
 
-from input_data import load_cases, load_input_data, validate_time_step, load_fcr_prices, load_hydro_parameters, load_inflow, load_grid_parameters, load_mfrr_data
+from input_data import load_cases, load_battery_parameters, load_da_prices, validate_time_step, load_fcr_prices, load_hydro_parameters, load_inflow, load_grid_parameters, load_mfrr_data
 from model import build_model, solve_model, solve_dual_model, build_hydro_model
-from results import collect_results, collect_constraint_results, save_results, plot_results, save_hydro_results, plot_binding_constraints, plot_results2, plot_binding_constraints2, plot_hydro_comparison
+from results import collect_results, collect_constraint_results, save_results, plot_results, save_hydro_results, plot_binding_constraints, plot_results2, plot_binding_constraints2, plot_hydro_comparison, plot_market_conditions, summarise_market_conditions
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -57,11 +57,49 @@ def main():
     """Read Excel inputs and run the selected cases."""
 
     # Read input data
-    batt, da = load_input_data(PROJECT_DIR / "input_data.xlsx")
+    batt = load_battery_parameters(PROJECT_DIR / "input_data.xlsx")
+    da = load_da_prices(PROJECT_DIR / "input_data.xlsx")
     cases = load_cases(PROJECT_DIR / "cases.xlsx")
     hydro = load_hydro_parameters(PROJECT_DIR / "input_data.xlsx")
     inflow = load_inflow(PROJECT_DIR / "input_data.xlsx", da, hydro)
     grid = load_grid_parameters(PROJECT_DIR / "input_data.xlsx")
+
+
+    # Read historical market inputs for the overview figure
+    fcr_prices, _ = load_fcr_prices(
+        PROJECT_DIR / "input_data.xlsx",
+        da,
+        include_fcr_n=True,
+    )
+
+    mfrr = load_mfrr_data(
+        PROJECT_DIR / "input_data.xlsx",
+        da,
+        include_mfrr_eam=True,
+    )
+
+    plot_market_conditions(
+        da=da,
+        fcr_prices=fcr_prices,
+        mfrr=mfrr,
+        output_dir=PROJECT_DIR / "results" / "Market_conditions",
+    )
+
+    market_summary = summarise_market_conditions(
+            da=da,
+            fcr_prices=fcr_prices,
+            mfrr=mfrr,
+            mfrr_market_share=0.10,
+            minimum_mfrr_bid=1.0,
+        )
+
+    output_dir = PROJECT_DIR / "results" / "Market_conditions"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    market_summary.to_excel(
+        output_dir / "market_summary.xlsx",
+        index=False,
+    )
 
 
     # Build and solve the hydropower model

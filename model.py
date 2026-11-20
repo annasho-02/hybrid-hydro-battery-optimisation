@@ -145,7 +145,7 @@ def build_model(
     # ===============================================================
 
     m.T = pyo.RangeSet(0, T - 1)       # 15-minute operating periods
-    m.E = pyo.RangeSet(0, T)           # Energy and reservoir state time points, including initial and final states
+    m.E = pyo.RangeSet(0, T)           # Period boundaries for energy and reservoir states
     m.H = pyo.RangeSet(0, T // 4 - 1)  # Hourly FCR-N delivery periods
 
     m.MFRRDirection = pyo.Set(initialize=("up", "down"))  # Upward and downward mFRR activation directions
@@ -401,11 +401,16 @@ def build_model(
         # Allow only charging or discharging in each DA period.
         m.DANoSimCh = pyo.Constraint(
             m.T,
-            rule=lambda m, t: m.p_ch_DA[t] <= batt.P_ch_max * m.u_DA[t],
+            rule=lambda m, t: (
+                m.p_ch_DA[t] <= batt.P_ch_max * (1 - m.u_DA[t])
+            ),
         )
+
         m.DANoSimDis = pyo.Constraint(
             m.T,
-            rule=lambda m, t: m.p_dis_DA[t] <= batt.P_dis_max * (1 - m.u_DA[t]),
+            rule=lambda m, t: (
+                m.p_dis_DA[t] <= batt.P_dis_max * m.u_DA[t]
+            ),
         )
 
         # Track stored energy when following only the DA schedule.
@@ -696,7 +701,7 @@ def build_model(
         - m.DegradationCost
     )
 
-    # Combined result from battery and fixed hydropower [EUR]
+    # Combined operating profit from battery and hydropower [EUR]
     m.Profit = pyo.Expression(
         expr=m.BatteryProfit + m.HydroDARevenue
     )

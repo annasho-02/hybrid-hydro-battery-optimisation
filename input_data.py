@@ -117,14 +117,13 @@ def load_cases(path):
     return cases
 
 
-def load_input_data(path):                                                  #vurdere å dele opp denne funksjonen i to, en for batteri og en for DA
-    """Read battery parameters and day-ahead prices from Excel."""
+def load_battery_parameters(path):
+    """Read battery parameters from Excel."""
 
-    # Read battery parameters
     df = pd.read_excel(
         path,
         sheet_name="Battery",
-        usecols="A:B"
+        usecols="A:B",
     ).dropna(how="all")
 
     values = df.set_index("parameter")["value"]
@@ -140,14 +139,19 @@ def load_input_data(path):                                                  #vur
         degr_cost_per_mwh=float(values["degr_cost_per_mwh"]),
     )
 
-    # Read day-ahead data
+    return batt
+
+
+def load_da_prices(path):
+    """Read and validate DA prices for the selected day."""
+
     da = pd.read_excel(
         path,
         sheet_name="DA",
-        usecols="A:C"
+        usecols="A:C",
     ).dropna(how="all")
 
-    # Rename the source columns to the names used in the model
+     # Rename the source columns to the names used in the model
     da = da.rename(columns={
         "Delivery Start (CET)": "timestamp_start",
         "Delivery End (CET)": "timestamp_end",
@@ -162,21 +166,19 @@ def load_input_data(path):                                                  #vur
             errors="raise",
         )
 
-    # Select 19 November 2025
+        if da[column].isna().any():
+            raise ValueError(f"Missing DA timestamps in {column}.")
+
+    # Select the analysis day
     start = pd.Timestamp("2025-11-19")
-    end = pd.Timestamp("2025-11-20")
+    end = start + pd.Timedelta(days=1)
 
     da = da.loc[
         (da["timestamp_start"] >= start)
         & (da["timestamp_start"] < end)
     ].copy()
 
-    if len(da) != 96:
-        raise ValueError(
-            f"Expected 96 DA periods for the selected date, found {len(da)}."
-        )
-
-    # Interpret the timestamps as local Norwegian time
+    # Interpret timestamps as local Norwegian time
     for column in ["timestamp_start", "timestamp_end"]:
         da[column] = da[column].dt.tz_localize("Europe/Oslo")
 
@@ -186,7 +188,52 @@ def load_input_data(path):                                                  #vur
         errors="raise",
     )
 
-    return batt, da.reset_index(drop=True)
+    if da["price_eur_per_mwh"].isna().any():
+        raise ValueError("Missing DA prices for the selected day.")
+
+    # Expected delivery periods for the selected day
+    expected_start = pd.date_range(
+        start=start.tz_localize("Europe/Oslo"),
+        end=end.tz_localize("Europe/Oslo"),
+        freq="15min",
+        inclusive="left",
+    )
+
+    if len(da) != len(expected_start):
+        raise ValueError(
+            f"Expected {len(expected_start)} DA periods "
+            f"for the selected day, found {len(da)}."
+        )
+
+    timestamps = pd.DatetimeIndex(da["timestamp_start"])
+
+    if timestamps.has_duplicates:
+        raise ValueError("Duplicate DA start times found.")
+
+    if not timestamps.is_monotonic_increasing:
+        raise ValueError(
+            "DA periods are not in chronological order."
+        )
+
+    # Check for missing periods or incorrect start times
+    if not timestamps.equals(expected_start):
+        raise ValueError(
+            "DA start times do not cover the selected day "
+            "at consecutive 15-minute intervals."
+        )
+
+    # Check period durations, gaps and overlaps
+    expected_end = expected_start + pd.Timedelta(minutes=15)
+    actual_end = pd.DatetimeIndex(da["timestamp_end"])
+
+    if not actual_end.equals(expected_end):
+        raise ValueError(
+            "DA end times do not match the expected "
+            "15-minute delivery periods."
+        )
+
+    return da.reset_index(drop=True)
+
 
 
 def load_hydro_parameters(path):
