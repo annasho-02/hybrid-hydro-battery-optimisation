@@ -7,6 +7,13 @@ import matplotlib.pyplot as plt
 import pandas as pd
 import pyomo.environ as pyo
 
+from pathlib import Path
+
+import numpy as np
+from matplotlib.colors import ListedColormap, BoundaryNorm
+from matplotlib.patches import Patch
+from matplotlib.lines import Line2D
+
 
 def collect_results(m, da, batt, case):
     """Collect model results in tables."""
@@ -1183,7 +1190,7 @@ def plot_results2(m, batt, case, output_dir, da):
 
 
 
-def plot_binding_constraints2(m, da, case, output_dir, tol=1e-6):
+def plot_binding_constraints3(m, da, case, output_dir, tol=1e-6):
     """Plot constraint slack for the DA schedule and actual operation."""
     from matplotlib.colors import ListedColormap
     from matplotlib.patches import Patch
@@ -1457,6 +1464,338 @@ def plot_binding_constraints2(m, da, case, output_dir, tol=1e-6):
 
     #plt.show()
     plt.close(fig)
+
+
+
+def plot_binding_constraints2(
+    m,
+    da,
+    case,
+    output_dir,
+    tol=1e-6,
+    case_label=None,
+):
+    """
+    Plot selected constraints for actual operation.
+
+    Energy buffers are checked at both period boundaries.
+    Market constraints are marked as inactive when the
+    corresponding market is not selected.
+
+    Time labels assume that the horizon starts at midnight.
+    """
+    output_dir = Path(output_dir)
+    periods = list(m.T)
+
+    if not periods:
+        return
+
+    labels = []
+    rows = []
+    group_boundaries = []
+
+    def add_row(label, slack_values, participating=None):
+        states = []
+
+        for i, slack in enumerate(slack_values):
+            slack = float(slack)
+
+            if not np.isfinite(slack):
+                raise ValueError(
+                    f"Non-finite slack in '{label}', "
+                    f"period {periods[i]}."
+                )
+
+            if slack < -tol:
+                state = 2
+            elif (
+                participating is not None
+                and not participating[i]
+            ):
+                state = 3
+            elif abs(slack) <= tol:
+                state = 1
+            else:
+                state = 0
+
+            states.append(state)
+
+        labels.append(label)
+        rows.append(states)
+
+    def start_group():
+        if rows:
+            group_boundaries.append(len(rows) - 0.5)
+
+    # Shared grid limits: actual operation
+    if case.include_grid_limits:
+        add_row(
+            "Grid export",
+            [m.GridExport[t].uslack() for t in periods],
+        )
+        add_row(
+            "Grid import",
+            [m.GridImport[t].lslack() for t in periods],
+        )
+
+    if case.include_fcr_n:
+        # Battery power margins, including FCR-N reservations
+        start_group()
+
+        if case.include_mfrr_eam:
+            up_power = m.FCRUpPowerActual
+            down_power = m.FCRDownPowerActual
+        else:
+            # Without mFRR, actual power equals DA power.
+            up_power = m.FCRUpPower
+            down_power = m.FCRDownPower
+
+        add_row(
+            "Battery upward power margin",
+            [up_power[t].uslack() for t in periods],
+        )
+        add_row(
+            "Battery downward power margin",
+            [down_power[t].uslack() for t in periods],
+        )
+
+        # Energy buffers: minimum slack across start and end
+        start_group()
+
+        add_row(
+            "FCR-N upward energy buffer",
+            [
+                min(
+                    m.FCRUpEnergy[t, k].uslack()
+                    for k in (0, 1)
+                )
+                for t in periods
+            ],
+        )
+        add_row(
+            "FCR-N downward energy buffer",
+            [
+                min(
+                    m.FCRDownEnergy[t, k].uslack()
+                    for k in (0, 1)
+                )
+                for t in periods
+            ],
+        )
+
+        # Hourly FCR-N market limits
+        start_group()
+
+        fcr_active = [
+            pyo.value(m.y_FCR[t // 4]) > 0.5
+            for t in periods
+        ]
+
+        add_row(
+            "FCR-N market-share limit",
+            [
+                m.FCRMarketVolume[t // 4].uslack()
+                for t in periods
+            ],
+            participating=fcr_active,
+        )
+        add_row(
+            "FCR-N minimum bid",
+            [
+                m.FCRMinimumBid[t // 4].uslack()
+                for t in periods
+            ],
+            participating=fcr_active,
+        )
+
+    # mFRR market limits
+    if case.include_mfrr_eam:
+        start_group()
+
+        for direction, name in (
+            ("up", "upward"),
+            ("down", "downward"),
+        ):
+            active = [
+                pyo.value(m.y_MFRR[t, direction]) > 0.5
+                for t in periods
+            ]
+
+            add_row(
+                f"mFRR {name}: volume limit",
+                [
+                    m.MFRRParticipation[t, direction].uslack()
+                    for t in periods
+                ],
+                participating=active,
+            )
+            add_row(
+                f"mFRR {name}: minimum bid",
+                [
+                    m.MFRRMinimumBid[t, direction].uslack()
+                    for t in periods
+                ],
+                participating=active,
+            )
+
+    if not rows:
+        return
+
+    # Identify the main case from its result folder.
+    # An explicit case_label overrides this.
+    if case_label is None:
+        folder_name = output_dir.name.upper()
+
+        if "COOPT" in folder_name:
+            case_label = "Case C"
+        elif "FIXEDHYDRO" in folder_name:
+            case_label = (
+                "Case B"
+                if case.include_mfrr_eam
+                else "Case A"
+            )
+
+    title_prefix = f"{case_label}: " if case_label else ""
+
+    delivery_date = pd.Timestamp(
+        da["timestamp_start"].iloc[0]
+    ).strftime("%d %B %Y")
+
+    colours = [
+        "#F7F7F7",  # Positive slack
+        "#7560A8",  # Binding
+        "#C73557",  # Violation
+        "#D5D5D5",  # No participation
+    ]
+
+    cmap = ListedColormap(colours)
+    norm = BoundaryNorm(
+        [-0.5, 0.5, 1.5, 2.5, 3.5],
+        cmap.N,
+    )
+
+    horizon_hours = len(periods) * case.delta_h
+
+    with plt.rc_context({
+        "font.family": "serif",
+        "font.size": 10,
+    }):
+        fig, ax = plt.subplots(
+            figsize=(12, 0.36 * len(rows) + 2.0),
+            constrained_layout=True,
+        )
+
+        ax.imshow(
+            np.asarray(rows),
+            aspect="auto",
+            interpolation="nearest",
+            cmap=cmap,
+            norm=norm,
+            extent=(
+                0,
+                horizon_hours,
+                len(rows) - 0.5,
+                -0.5,
+            ),
+        )
+
+        ax.set_yticks(range(len(labels)))
+        ax.set_yticklabels(labels, fontsize=10)
+        ax.tick_params(axis="y", length=0, pad=8)
+
+        # Time labels every three hours
+        ticks = np.arange(
+            0,
+            horizon_hours + 1e-9,
+            3.0,
+        )
+
+        if not np.isclose(ticks[-1], horizon_hours):
+            ticks = np.append(ticks, horizon_hours)
+
+        tick_labels = []
+        for hour in ticks:
+            total_minutes = round(hour * 60)
+            hh, mm = divmod(total_minutes, 60)
+            tick_labels.append(f"{hh:02d}:{mm:02d}")
+
+        ax.set_xticks(ticks)
+        ax.set_xticklabels(tick_labels)
+        ax.tick_params(axis="x", labelsize=9)
+        ax.set_xlim(0, horizon_hours)
+
+        # Row separators
+        for boundary in range(len(rows) + 1):
+            ax.axhline(
+                boundary - 0.5,
+                color="#D0D0D0",
+                linewidth=0.5,
+            )
+
+        # Constraint-group separators
+        for boundary in group_boundaries:
+            ax.axhline(
+                boundary,
+                color="#777777",
+                linewidth=1.0,
+            )
+
+        # Hourly vertical guides
+        for hour in np.arange(
+            0,
+            horizon_hours + 1e-9,
+            1.0,
+        ):
+            ax.axvline(
+                hour,
+                color="#BBBBBB",
+                linewidth=0.5,
+                alpha=0.8,
+            )
+
+        ax.set_xlabel("Time of day", labelpad=7)
+        ax.set_title(
+            f"{title_prefix}"
+            "Selected constraints for actual operation\n"
+            f"{delivery_date}",
+            fontsize=12,
+            pad=12,
+        )
+
+        legend_labels = [
+            "Positive slack",
+            "Binding",
+            "Violation",
+            "No participation",
+        ]
+
+        ax.legend(
+            handles=[
+                Patch(facecolor=colour, label=label)
+                for colour, label in zip(
+                    colours, legend_labels
+                )
+            ],
+            loc="upper center",
+            bbox_to_anchor=(0.5, -0.16),
+            ncol=4,
+            frameon=False,
+            fontsize=9,
+        )
+
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        fig.savefig(
+            output_dir / "binding_constraints.pdf",
+            bbox_inches="tight",
+        )
+        fig.savefig(
+            output_dir / "binding_constraints.png",
+            dpi=300,
+            bbox_inches="tight",
+        )
+
+        plt.close(fig)
 
 
 
@@ -1843,10 +2182,740 @@ def summarise_market_conditions(
 
     summary = pd.DataFrame(rows)
 
-    print("\nMarket conditions summary")
-    print(summary.to_string(
-        index=False,
-        float_format=lambda value: f"{value:.2f}",
-    ))
+    #print("\nMarket conditions summary")
+    #print(summary.to_string(
+        #index=False,
+        #float_format=lambda value: f"{value:.2f}",
+    #))
 
     return summary
+
+
+
+
+def plot_market_participation_comparison(
+    case_a_file,
+    case_b_file,
+    output_dir,
+    batt,
+    fcr_energy_hours=1.0,
+):
+    """Create an A–B comparison and a separate DA–mFRR figure."""
+    from pathlib import Path
+    import numpy as np
+
+    a = pd.read_excel(case_a_file, sheet_name="Operation")
+    b = pd.read_excel(case_b_file, sheet_name="Operation")
+
+    for column in ("timestamp_start", "timestamp_end"):
+        if not a[column].equals(b[column]):
+            raise ValueError(
+                "Cases A and B must cover the same delivery periods."
+            )
+
+    n = len(a)
+    if n != 96:
+        raise ValueError("Expected 96 periods for the selected day.")
+
+    hours = np.arange(n + 1) * 0.25
+    centres = hours[:-1] + 0.125
+    ticks = np.arange(0, 25, 3)
+    tick_labels = [f"{int(h):02d}:00" for h in ticks]
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    colours = {
+        "charge": "#0072B2",
+        "discharge": "#D55E00",
+        "fcr": "#7B3294",
+        "energy": "#009E73",
+    }
+
+    def format_time_axis(ax):
+        ax.set_xlim(0, 24)
+        ax.set_xticks(ticks, tick_labels)
+        ax.grid(axis="y", alpha=0.25)
+        ax.set_axisbelow(True)
+
+    def save_figure(fig, filename):
+        for extension in ("pdf", "png"):
+            fig.savefig(
+                output_dir / f"{filename}.{extension}",
+                dpi=300,
+            )
+        plt.close(fig)
+
+    with plt.rc_context({
+        "font.family": "serif",
+        "font.size": 10,
+    }):
+
+        # ----------------------------------------------------------
+        # Figure 1: Comparison of actual operation in Cases A and B
+        # ----------------------------------------------------------
+        fig = plt.figure(
+            figsize=(12, 8.5),
+            constrained_layout=True,
+        )
+
+        gs = fig.add_gridspec(
+            4, 2,
+            height_ratios=[0.16, 1, 1, 1.2],
+        )
+
+        headings = (
+            "Case A: DA + FCR-N",
+            "Case B: DA + FCR-N + mFRR EAM",
+        )
+
+        for col, heading in enumerate(headings):
+            heading_ax = fig.add_subplot(gs[0, col])
+            heading_ax.axis("off")
+            heading_ax.text(
+                0.5,
+                0.5,
+                heading,
+                ha="center",
+                va="center",
+                fontsize=12,
+                fontweight="bold",
+            )
+
+        axes = []
+        for row in range(3):
+            left = fig.add_subplot(
+                gs[row + 1, 0],
+                sharex=axes[0][0] if axes else None,
+            )
+            right = fig.add_subplot(
+                gs[row + 1, 1],
+                sharex=left,
+                sharey=left,
+            )
+            axes.append((left, right))
+
+        panel_labels = [
+            ("(a)", "(b)"),
+            ("(c)", "(d)"),
+            ("(e)", "(f)"),
+        ]
+
+        for col, data in enumerate((a, b)):
+            power_ax = axes[0][col]
+            fcr_ax = axes[1][col]
+            energy_ax = axes[2][col]
+
+            # Actual charging and discharging
+            power_ax.bar(
+                centres,
+                -data["charge_mw"].clip(lower=0),
+                width=0.25,
+                color=colours["charge"],
+                label="Charging",
+            )
+            power_ax.bar(
+                centres,
+                data["discharge_mw"].clip(lower=0),
+                width=0.25,
+                color=colours["discharge"],
+                label="Discharging",
+            )
+            power_ax.axhline(
+                0,
+                color="black",
+                linewidth=0.6,
+            )
+            power_ax.set_ylim(
+                -1.1 * batt.P_ch_max,
+                1.1 * batt.P_dis_max,
+            )
+            power_ax.set_title(
+                f"{panel_labels[0][col]} Actual battery operation",
+                loc="left",
+            )
+
+            # Reserved FCR-N capacity
+            reserve = data["fcr_capacity_mw"].to_numpy()
+
+            fcr_ax.stairs(
+                reserve,
+                hours,
+                baseline=None,
+                color=colours["fcr"],
+                linewidth=1.5,
+                label="FCR-N capacity",
+            )
+            fcr_ax.set_title(
+                f"{panel_labels[1][col]} FCR-N reservation",
+                loc="left",
+            )
+
+            # Stored energy at period boundaries
+            energy = np.r_[
+                data["energy_start_mwh"].iloc[0],
+                data["energy_end_mwh"].to_numpy(),
+            ]
+
+            # Energy range permitted by each period's reservation
+            lower = (
+                batt.E_min
+                + reserve * fcr_energy_hours / batt.eta_dis
+            )
+            upper = (
+                batt.E_max
+                - batt.eta_ch * reserve * fcr_energy_hours
+            )
+
+            lower_edges = np.r_[lower, lower[-1]]
+            upper_edges = np.r_[upper, upper[-1]]
+
+            energy_ax.fill_between(
+                hours,
+                lower_edges,
+                upper_edges,
+                step="post",
+                color="0.90",
+                label="Range with FCR-N",
+            )
+
+            for boundary in (lower_edges, upper_edges):
+                energy_ax.step(
+                    hours,
+                    boundary,
+                    where="post",
+                    color="0.5",
+                    linestyle="--",
+                    linewidth=0.8,
+                )
+
+            energy_ax.plot(
+                hours,
+                energy,
+                color=colours["energy"],
+                linewidth=1.5,
+                label="Stored energy",
+            )
+
+            energy_ax.axhline(
+                batt.E_min,
+                color="black",
+                linestyle=":",
+                linewidth=0.9,
+                label="Energy limits",
+            )
+            energy_ax.axhline(
+                batt.E_max,
+                color="black",
+                linestyle=":",
+                linewidth=0.9,
+            )
+
+            energy_ax.set_ylim(
+                0,
+                batt.E_max + 0.15,
+            )
+            energy_ax.set_title(
+                f"{panel_labels[2][col]} Battery stored energy",
+                loc="left",
+                pad=32,
+            )
+
+        maximum_fcr = max(
+            a["fcr_capacity_mw"].max(),
+            b["fcr_capacity_mw"].max(),
+        )
+        axes[1][0].set_ylim(
+            0,
+            max(0.1, maximum_fcr * 1.15),
+        )
+
+        axes[0][0].set_ylabel("Battery power [MW]")
+        axes[1][0].set_ylabel("FCR-N capacity [MW]")
+        axes[2][0].set_ylabel("Stored energy [MWh]")
+
+        for row in axes:
+            for ax in row:
+                format_time_axis(ax)
+
+            row[1].tick_params(labelleft=False)
+
+        for row in axes[:2]:
+            for ax in row:
+                ax.tick_params(labelbottom=False)
+
+        for ax in axes[2]:
+            ax.set_xlabel("Time of day")
+
+        # Legends apply to both columns
+        axes[0][0].legend(
+            loc="upper right",
+            frameon=False,
+            fontsize=8,
+            ncol=2,
+        )
+        axes[1][0].legend(
+            loc="upper right",
+            frameon=False,
+            fontsize=8,
+        )
+        axes[2][0].legend(
+            loc="lower center",
+            bbox_to_anchor=(0.5, 1.02),
+            ncol=3,
+            frameon=False,
+            fontsize=8,
+        )
+
+        save_figure(
+            fig,
+            "market_participation_comparison",
+        )
+
+        # ----------------------------------------------------------
+        # Figure 2: DA–mFRR coordination in Case B
+        # ----------------------------------------------------------
+        fig, ax = plt.subplots(
+            figsize=(10, 3.8),
+            constrained_layout=True,
+        )
+
+        ax.stairs(
+            b["da_power_mw"].to_numpy(),
+            hours,
+            baseline=None,
+            color="black",
+            linestyle="--",
+            linewidth=1.3,
+            label="DA schedule",
+        )
+        ax.stairs(
+            b["mfrr_up_mw"].to_numpy(),
+            hours,
+            baseline=None,
+            color=colours["discharge"],
+            linewidth=1.3,
+            label="Upward mFRR",
+        )
+        ax.stairs(
+            b["battery_actual_power_mw"].to_numpy(),
+            hours,
+            baseline=None,
+            color=colours["energy"],
+            linewidth=1.7,
+            label="Actual battery power",
+        )
+
+        # Draw last so downward activation remains visible
+        ax.stairs(
+            -b["mfrr_down_mw"].to_numpy(),
+            hours,
+            baseline=None,
+            color=colours["charge"],
+            linestyle=":",
+            linewidth=2.2,
+            zorder=5,
+            label="Downward mFRR",
+        )
+
+        ax.axhline(
+            0,
+            color="0.5",
+            linewidth=0.6,
+            zorder=0,
+        )
+        ax.set_title(
+            "Case B: DA schedule and mFRR activation",
+            loc="left",
+        )
+        ax.set_ylabel("Power [MW]")
+        ax.set_xlabel("Time of day")
+
+        format_time_axis(ax)
+        ax.margins(y=0.25)
+
+        # Consistent legend order
+        handles, labels = ax.get_legend_handles_labels()
+        order = [0, 1, 3, 2]
+
+        ax.legend(
+            [handles[i] for i in order],
+            [labels[i] for i in order],
+            loc="upper right",
+            frameon=False,
+            fontsize=9,
+            ncol=2,
+        )
+
+        save_figure(
+            fig,
+            "case_b_da_mfrr_coordination",
+        )
+
+
+
+
+def plot_joint_optimisation_comparison(
+    case_b_file,
+    case_c_file,
+    output_dir,
+    export_limit_mw=14.0,
+    import_limit_mw=2.0,
+    fcr_power_factor=1.34,
+):
+    """
+    Compare Cases B and C using saved Operation sheets.
+
+    Dashed lines: Case B
+    Solid lines: Case C
+
+    Shaded grid ranges include the power margin reserved
+    for FCR-N in both directions.
+    """
+    b = pd.read_excel(case_b_file, sheet_name="Operation")
+    c = pd.read_excel(case_c_file, sheet_name="Operation")
+
+    required = [
+        "timestamp_start",
+        "timestamp_end",
+        "hydro_production_mw",
+        "battery_actual_power_mw",
+        "fcr_capacity_mw",
+        "grid_power_mw",
+    ]
+
+    for name, data in [("Case B", b), ("Case C", c)]:
+        missing = [
+            column for column in required
+            if column not in data.columns
+        ]
+        if missing:
+            raise ValueError(
+                f"{name}: missing columns {missing}"
+            )
+
+    def parse_time(values):
+        return pd.to_datetime(
+            values,
+            format="%d.%m.%Y %H:%M",
+        )
+
+    starts_b = parse_time(b["timestamp_start"])
+    starts_c = parse_time(c["timestamp_start"])
+    ends_b = parse_time(b["timestamp_end"])
+    ends_c = parse_time(c["timestamp_end"])
+
+    if (
+        not starts_b.equals(starts_c)
+        or not ends_b.equals(ends_c)
+    ):
+        raise ValueError(
+            "Cases B and C must cover the same periods."
+        )
+
+    origin = starts_b.iloc[0].normalize()
+
+    edges = np.r_[
+        (starts_b - origin).dt.total_seconds().to_numpy()
+        / 3600,
+        (ends_b.iloc[-1] - origin).total_seconds() / 3600,
+    ]
+
+    if (
+        np.any(np.diff(edges) <= 0)
+        or not np.allclose(
+            (
+                starts_b.iloc[1:].reset_index(drop=True)
+                - ends_b.iloc[:-1].reset_index(drop=True)
+            ).dt.total_seconds(),
+            0,
+        )
+    ):
+        raise ValueError(
+            "Operating periods must be ordered and contiguous."
+        )
+
+    colours = {
+        "hydro": "#0072B2",
+        "battery": "#009E73",
+        "fcr": "#7B3294",
+        "grid": "#0072B2",
+        "margin_b": "#0072B2",
+        "margin_c": "#E69F00",
+    }
+
+    def plot_pair(ax, column, colour):
+        # Draw Case B last so its dashed line remains visible
+        # when the two profiles overlap.
+        ax.stairs(
+            c[column].to_numpy(dtype=float),
+            edges,
+            baseline=None,
+            color=colour,
+            linestyle="-",
+            linewidth=1.7,
+            zorder=3,
+        )
+        ax.stairs(
+            b[column].to_numpy(dtype=float),
+            edges,
+            baseline=None,
+            color=colour,
+            linestyle="--",
+            linewidth=1.5,
+            zorder=4,
+        )
+
+    with plt.rc_context({
+        "font.family": "serif",
+        "font.size": 10,
+        "axes.titlesize": 11,
+        "axes.labelsize": 10,
+        "legend.fontsize": 9,
+    }):
+        fig, axes = plt.subplots(
+            4,
+            1,
+            figsize=(10, 9),
+            sharex=True,
+            constrained_layout=True,
+            gridspec_kw={
+                "height_ratios": [1, 1, 0.85, 1.15],
+            },
+        )
+
+        # (a) Hydropower production
+        plot_pair(
+            axes[0],
+            "hydro_production_mw",
+            colours["hydro"],
+        )
+
+        axes[0].set_title(
+            "(a) Hydropower production",
+            loc="left",
+        )
+        axes[0].set_ylabel("Power [MW]")
+
+        hydro_peak = max(
+            b["hydro_production_mw"].max(),
+            c["hydro_production_mw"].max(),
+        )
+        axes[0].set_ylim(
+            0,
+            max(1.12 * hydro_peak, 0.1),
+        )
+
+        # Case legend applies to all panels.
+        axes[0].legend(
+            handles=[
+                Line2D(
+                    [0], [0],
+                    color="#333333",
+                    linestyle="--",
+                    linewidth=1.5,
+                    label="Case B: fixed hydropower",
+                ),
+                Line2D(
+                    [0], [0],
+                    color="#333333",
+                    linestyle="-",
+                    linewidth=1.7,
+                    label="Case C: joint optimisation",
+                ),
+            ],
+            loc="upper left",
+            frameon=False,
+            fontsize=10,
+            handlelength=3.5,
+        )
+
+        # (b) Actual battery power
+        plot_pair(
+            axes[1],
+            "battery_actual_power_mw",
+            colours["battery"],
+        )
+
+        axes[1].set_title(
+            "(b) Actual battery operation",
+            loc="left",
+        )
+        axes[1].set_ylabel("Battery power [MW]")
+        axes[1].axhline(
+            0,
+            color="#777777",
+            linewidth=0.7,
+            zorder=1,
+        )
+
+        battery_peak = max(
+            b["battery_actual_power_mw"].abs().max(),
+            c["battery_actual_power_mw"].abs().max(),
+            0.1,
+        )
+        axes[1].set_ylim(
+            -1.12 * battery_peak,
+            1.12 * battery_peak,
+        )
+
+        # (c) FCR-N reservation
+        plot_pair(
+            axes[2],
+            "fcr_capacity_mw",
+            colours["fcr"],
+        )
+
+        axes[2].set_title(
+            "(c) FCR-N reservation",
+            loc="left",
+        )
+        axes[2].set_ylabel("FCR-N capacity [MW]")
+
+        fcr_peak = max(
+            b["fcr_capacity_mw"].max(),
+            c["fcr_capacity_mw"].max(),
+        )
+        axes[2].set_ylim(
+            0,
+            max(1.15 * fcr_peak, 0.1),
+        )
+
+        # (d) Actual grid exchange and FCR-N margins
+        ax = axes[3]
+
+        for data, colour, label in [
+            (
+                b,
+                colours["margin_b"],
+                "FCR-N margin: Case B",
+            ),
+            (
+                c,
+                colours["margin_c"],
+                "FCR-N margin: Case C",
+            ),
+        ]:
+            power = data["grid_power_mw"].to_numpy(
+                dtype=float
+            )
+            margin = (
+                fcr_power_factor
+                * data["fcr_capacity_mw"].to_numpy(
+                    dtype=float
+                )
+            )
+
+            lower = power - margin
+            upper = power + margin
+
+            ax.fill_between(
+                edges,
+                np.r_[lower, lower[-1]],
+                np.r_[upper, upper[-1]],
+                step="post",
+                color=colour,
+                alpha=0.15,
+                linewidth=0,
+                label=label,
+                zorder=1,
+            )
+
+        plot_pair(
+            ax,
+            "grid_power_mw",
+            colours["grid"],
+        )
+
+        ax.axhline(
+            export_limit_mw,
+            color="black",
+            linestyle=":",
+            linewidth=1.2,
+            label="Grid limits",
+            zorder=5,
+        )
+        ax.axhline(
+            -import_limit_mw,
+            color="black",
+            linestyle=":",
+            linewidth=1.2,
+            zorder=5,
+        )
+        ax.axhline(
+            0,
+            color="#777777",
+            linewidth=0.6,
+            zorder=1,
+        )
+
+        # Extra title spacing leaves room for the legend
+        # above the plotting area.
+        ax.set_title(
+            "(d) Actual power at the grid connection",
+            loc="left",
+            pad=32,
+        )
+        ax.set_ylabel("Power [MW]")
+        ax.set_ylim(
+            -import_limit_mw - 0.8,
+            export_limit_mw + 1.0,
+        )
+
+        ax.legend(
+            loc="lower center",
+            bbox_to_anchor=(0.5, 1.02),
+            ncol=3,
+            frameon=False,
+            fontsize=9,
+            handlelength=2.5,
+            columnspacing=1.5,
+        )
+
+        # Common formatting
+        for ax in axes:
+            ax.set_axisbelow(True)
+            ax.grid(
+                axis="y",
+                color="#E5E5E5",
+                linewidth=0.6,
+            )
+            ax.tick_params(
+                axis="both",
+                labelsize=9,
+            )
+            ax.set_xlim(edges[0], edges[-1])
+
+        ticks = np.arange(
+            edges[0],
+            edges[-1] + 1e-9,
+            3.0,
+        )
+
+        if not np.isclose(ticks[-1], edges[-1]):
+            ticks = np.append(ticks, edges[-1])
+
+        tick_labels = []
+        for hour in ticks:
+            hh, mm = divmod(round(hour * 60), 60)
+            tick_labels.append(f"{hh:02d}:{mm:02d}")
+
+        axes[-1].set_xticks(ticks)
+        axes[-1].set_xticklabels(tick_labels)
+        axes[-1].set_xlabel("Time of day")
+
+        output_dir = Path(output_dir)
+        output_dir.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        for extension in ("pdf", "png"):
+            fig.savefig(
+                output_dir
+                / f"joint_optimisation_comparison.{extension}",
+                dpi=300,
+                bbox_inches="tight",
+            )
+
+        plt.close(fig)

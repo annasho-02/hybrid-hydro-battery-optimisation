@@ -762,5 +762,177 @@ def solve_dual_model(m, solver_name="appsi_highs", tee=False):
 
 
 
+def check_mfrr_volume_dual(
+    dual_model,
+    t=4,
+    direction="up",
+    epsilon=0.001,
+):
+    """
+    Check a dual value by changing one constraint bound
+    in a copy of the solved fixed-integer LP.
+
+    t=4 corresponds to 01:00--01:15 for a midnight start
+    and 15-minute periods.
+    """
+    if epsilon <= 0:
+        raise ValueError("epsilon must be positive.")
+
+    active = pyo.value(
+        dual_model.y_MFRR[t, direction]
+    )
+
+    if active < 0.5:
+        raise ValueError(
+            "Choose a period with active mFRR participation."
+        )
+
+    constraint = dual_model.MFRRParticipation[
+        t, direction
+    ]
+
+    base_profit = pyo.value(dual_model.Obj)
+    base_bound = pyo.value(constraint.upper)
+    dual = dual_model.dual.get(constraint)
+
+    if dual is None:
+        raise ValueError(
+            "No dual value found for the selected constraint."
+        )
+
+    print(
+        f"\nDual check: MFRRParticipation"
+        f"[{t}, {direction}]"
+    )
+    print(f"Original bound: {base_bound:.6f} MW")
+    print(f"Dual value: {dual:.6f} EUR/MW")
+
+    for change in (-epsilon, epsilon):
+        test_model = dual_model.clone()
+
+        test_constraint = test_model.MFRRParticipation[
+            t, direction
+        ]
+
+        # Change only this constraint bound.
+        # Keep all fixed integer decisions unchanged.
+        test_constraint.set_value(
+            (
+                None,
+                test_constraint.body,
+                base_bound + change,
+            )
+        )
+
+        solve_model(test_model)
+
+        actual_change = (
+            pyo.value(test_model.Obj) - base_profit
+        )
+        predicted_change = dual * change
+
+        print(f"\nBound change: {change:+.6f} MW")
+        print(
+            f"Predicted profit change: "
+            f"{predicted_change:+.8f} EUR"
+        )
+        print(
+            f"Actual profit change:    "
+            f"{actual_change:+.8f} EUR"
+        )
+        print(
+            f"Difference:              "
+            f"{actual_change - predicted_change:+.8f} EUR"
+        )
+
+
+
+def check_export_dual(
+    dual_model,
+    t=53,
+    epsilon=0.001,
+):
+    """
+    Check the actual grid export constraint in one period.
+
+    With 15-minute periods starting at midnight:
+    t=53 corresponds to 13:15--13:30.
+
+    Integer decisions remain fixed.
+    """
+    if epsilon <= 0:
+        raise ValueError("epsilon must be positive.")
+
+    constraint = dual_model.GridExport[t]
+
+    if not constraint.has_ub():
+        raise ValueError(
+            "The selected constraint must have an upper bound."
+        )
+
+    dual = dual_model.dual.get(constraint)
+
+    if dual is None:
+        raise ValueError(
+            "No dual value found for the export constraint."
+        )
+
+    base_profit = pyo.value(dual_model.Obj)
+    base_upper = pyo.value(constraint.upper)
+    base_slack = constraint.uslack()
+
+    print(
+        f"\nExport dual check: {dual_model.name}"
+        f"\nConstraint: GridExport[{t}]"
+        f"\nPeriod: 13:15--13:30"
+        f"\nOriginal slack: {base_slack:.8f} MW"
+        f"\nDual value: {dual:.6f} EUR/MW"
+    )
+
+    for change in (-epsilon, epsilon):
+        test_model = dual_model.clone()
+        test_constraint = test_model.GridExport[t]
+
+        # Positive change relaxes this period's export limit.
+        # Negative change tightens it.
+        test_constraint.set_value(
+            (
+                None,
+                test_constraint.body,
+                base_upper + change,
+            )
+        )
+
+        solve_model(test_model)
+
+        actual_change = (
+            pyo.value(test_model.Obj) - base_profit
+        )
+        predicted_change = dual * change
+
+        print(
+            f"\nExport-bound change: {change:+.6f} MW"
+            f"\nPredicted profit change: "
+            f"{predicted_change:+.8f} EUR"
+            f"\nActual profit change:    "
+            f"{actual_change:+.8f} EUR"
+            f"\nDifference:              "
+            f"{actual_change - predicted_change:+.8f} EUR"
+        )
+
+        print(
+            "Operating response:"
+            f"\n  Hydropower: "
+            f"{pyo.value(dual_model.p_hydro[t]):.6f}"
+            f" -> {pyo.value(test_model.p_hydro[t]):.6f} MW"
+            f"\n  Actual battery power: "
+            f"{pyo.value(dual_model.p_battery_actual[t]):.6f}"
+            f" -> "
+            f"{pyo.value(test_model.p_battery_actual[t]):.6f} MW"
+            f"\n  FCR-N reservation: "
+            f"{pyo.value(dual_model.r_FCR[t // 4]):.6f}"
+            f" -> "
+            f"{pyo.value(test_model.r_FCR[t // 4]):.6f} MW"
+        )
 
 
