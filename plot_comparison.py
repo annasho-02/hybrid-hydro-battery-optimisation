@@ -1,7 +1,7 @@
 from pathlib import Path
 
 from input_data import load_battery_parameters
-from results import plot_market_participation_comparison, plot_joint_optimisation_comparison
+from results import plot_market_participation_comparison, plot_joint_optimisation_comparison, plot_sensitivity, plot_fcr_dispatch_sensitivity
 
 PROJECT_DIR = Path(__file__).resolve().parent
 
@@ -48,3 +48,8 @@ plot_joint_optimisation_comparison(
     import_limit_mw=2.0,
     fcr_power_factor=1.34,
 )
+
+
+plot_sensitivity(PROJECT_DIR / "results")
+
+plot_fcr_dispatch_sensitivity(PROJECT_DIR / "results")

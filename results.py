@@ -2919,3 +2919,112 @@ def plot_joint_optimisation_comparison(
             )
 
         plt.close(fig)
+
+
+
+
+def plot_sensitivity(results_dir):
+    results_dir = Path(results_dir)
+    summary = pd.read_excel(
+        results_dir / "sensitivity_results.xlsx",
+        sheet_name="Summary",
+    )
+    base = summary.loc[summary["parameter"] == "base"]
+
+    grid_panels = [
+        ("P_import_max", "import_limit_mw", "Import limit [MW]"),
+        ("P_export_max", "export_limit_mw", "Export limit [MW]"),
+    ]
+    market_panels = [
+        ("fcr_market_share", "fcr_market_share_pct", "FCR-N participation limit [%]"),
+        ("mfrr_market_share", "mfrr_market_share_pct", "mFRR participation limit [%]"),
+    ]
+
+    figures = [
+        ("sensitivity_grid_limits.pdf", grid_panels),
+        ("sensitivity_market_participation.pdf", market_panels),
+    ]
+
+    colour = "#155979"
+
+    for filename, panels in figures:
+        fig, axes = plt.subplots(
+            1, 2, figsize=(7.3, 2.8), sharey=True, layout="constrained"
+        )
+
+        for ax, (parameter, x_column, x_label) in zip(axes, panels):
+            scenarios = summary.loc[summary["parameter"] == parameter]
+            data = pd.concat([scenarios, base]).sort_values(x_column)
+            x = data[x_column]
+
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
+            ax.set_axisbelow(True)
+            ax.grid(axis="y", color="#e5e8eb", linewidth=0.7)
+            ax.axhline(0, color="#6b7280", linestyle="--", linewidth=0.9)
+
+            ax.plot(x, data["profit_change_eur"], "o-", color=colour, markersize=4)
+            ax.scatter(
+                base[x_column], base["profit_change_eur"],
+                facecolor="white", edgecolor=colour, s=34, zorder=4,
+            )
+
+            ax.set_xticks(x, [f"{value:g}" for value in x])
+            ax.set_xlabel(x_label)
+
+        fig.supylabel("Change in profit [EUR]", fontsize=10)
+        fig.savefig(results_dir / filename)
+        plt.close(fig)
+
+
+
+def plot_fcr_dispatch_sensitivity(results_dir):
+    results_dir = Path(results_dir)
+    summary = pd.read_excel(
+        results_dir / "sensitivity_results.xlsx",
+        sheet_name="Summary",
+    )
+
+    data = summary.loc[
+        summary["parameter"].isin(["base", "fcr_market_share"])
+    ].sort_values("fcr_market_share_pct")
+
+    positions = list(range(len(data)))
+    labels = [
+        f"{share:g} (base)" if parameter == "base" else f"{share:g}"
+        for share, parameter in zip(
+            data["fcr_market_share_pct"], data["parameter"]
+        )
+    ]
+
+    fig, (ax_fcr, ax_mfrr) = plt.subplots(
+        1, 2, figsize=(7.3, 3.1), layout="constrained"
+    )
+
+    ax_fcr.bar(positions, data["fcr_reserved_mw_h"], width=0.55, color="#155979")
+    ax_fcr.set_ylabel("FCR-N capacity reserved [MW·h]")
+
+    width = 0.32
+    ax_mfrr.bar(
+        [x - width / 2 for x in positions],
+        data["mfrr_up_mwh"],
+        width=width, color="#155979", label="Upward",
+    )
+    ax_mfrr.bar(
+        [x + width / 2 for x in positions],
+        data["mfrr_down_mwh"],
+        width=width, color="#a35326", label="Downward",
+    )
+    ax_mfrr.set_ylabel("mFRR activation [MWh]")
+    ax_mfrr.legend(frameon=False)
+
+    for ax in (ax_fcr, ax_mfrr):
+        ax.set_xticks(positions, labels)
+        ax.set_xlabel("FCR-N participation limit [%]")
+        ax.set_axisbelow(True)
+        ax.grid(axis="y", color="#e5e8eb", linewidth=0.7)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+    fig.savefig(results_dir / "sensitivity_fcr_dispatch.pdf")
+    plt.close(fig)
