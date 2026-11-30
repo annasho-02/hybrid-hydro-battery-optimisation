@@ -2,7 +2,7 @@ from pathlib import Path
 import pyomo.environ as pyo
 
 from input_data import load_cases, load_battery_parameters, load_da_prices, validate_time_step, load_fcr_prices, load_hydro_parameters, load_inflow, load_grid_parameters, load_mfrr_data
-from model import build_model, solve_model, solve_dual_model, build_hydro_model, check_mfrr_volume_dual, check_export_dual
+from model import build_model, solve_model, solve_dual_model, build_hydro_model, check_mfrr_activation_bound_dual, check_export_dual
 from results import collect_results, collect_constraint_results, save_results, plot_results, save_hydro_results, plot_binding_constraints, plot_results2, plot_binding_constraints2, plot_hydro_comparison, plot_market_conditions, summarise_market_conditions
 
 
@@ -57,7 +57,7 @@ def run_case(case, batt, da, hydro_schedule, grid, hydro, inflow):
 
     # Technical check for Case B only
     if case.case_name == "DA_FCR_N_MFRR_EAM_FIXEDHYDRO":
-        check_mfrr_volume_dual(
+        check_mfrr_activation_bound_dual(
             dual_model,
             t=4,
             direction="up",

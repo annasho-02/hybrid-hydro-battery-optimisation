@@ -1338,7 +1338,7 @@ def plot_binding_constraints3(m, da, case, output_dir, tol=1e-6):
             ]
 
             add_row(
-                f"mFRR {direction}: volume limit",
+                f"mFRR {direction}: activation upper bound",
                 [
                     m.MFRRParticipation[t, direction].uslack()
                     for t in periods
@@ -1622,7 +1622,7 @@ def plot_binding_constraints2(
             ]
 
             add_row(
-                f"mFRR {name}: volume limit",
+                f"mFRR {name}: activation upper bound",
                 [
                     m.MFRRParticipation[t, direction].uslack()
                     for t in periods

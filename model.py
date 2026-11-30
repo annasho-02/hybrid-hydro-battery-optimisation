@@ -724,6 +724,7 @@ def build_model(
 def solve_model(m, solver_name="appsi_highs", tee=False):
     """Solve the model and check that the solution is optimal."""
     solver = pyo.SolverFactory(solver_name)
+    solver.options["mip_rel_gap"] = 1e-7
     result = solver.solve(m, tee=tee, load_solutions=False)
 
     if result.solver.termination_condition != pyo.TerminationCondition.optimal:
@@ -762,7 +763,7 @@ def solve_dual_model(m, solver_name="appsi_highs", tee=False):
 
 
 
-def check_mfrr_volume_dual(
+def check_mfrr_activation_bound_dual(
     dual_model,
     t=4,
     direction="up",
