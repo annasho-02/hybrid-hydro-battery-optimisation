@@ -20,6 +20,10 @@ from results import collect_results
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
+INPUT_FILE = PROJECT_DIR / "input_data.xlsx"
+CASES_FILE = PROJECT_DIR / "cases.xlsx"
+RESULTS_DIR = PROJECT_DIR / "results"
+
 CASE_NAME = "DA_FCR_N_MFRR_EAM_COOPT_HYDRO"
 # (attribute, unit in Excel, tested values in that unit)
 SWEEPS = (
@@ -106,8 +110,7 @@ def collect_sensitivity_results(model, da, batt, case):
 
 
 def main():
-    input_path = PROJECT_DIR / "input_data.xlsx"
-    cases = load_cases(PROJECT_DIR / "cases.xlsx")
+    cases = load_cases(CASES_FILE)
     cases_by_name = {case.case_name: case for case in cases}
     case = cases_by_name[CASE_NAME]
     if case.hydro_mode != "cooptimized" or not all((
@@ -116,17 +119,17 @@ def main():
     )):
         raise ValueError("Case C must co-optimise hydro and include DA, grid limits, FCR-N and mFRR.")
 
-    da = load_da_prices(input_path)
+    da = load_da_prices(INPUT_FILE)
     validate_time_step(da, case)
     if case.delta_h != 0.25:
         raise ValueError("This version requires 15-minute periods.")
 
-    batt = load_battery_parameters(input_path)
-    hydro = load_hydro_parameters(input_path)
-    inflow = load_inflow(input_path, da, hydro)
-    grid = load_grid_parameters(input_path)
-    fcr_prices, fcr_volumes = load_fcr_prices(input_path, da, case.include_fcr_n)
-    mfrr = load_mfrr_data(input_path, da, case.include_mfrr_eam)
+    batt = load_battery_parameters(INPUT_FILE)
+    hydro = load_hydro_parameters(INPUT_FILE)
+    inflow = load_inflow(INPUT_FILE, da, hydro)
+    grid = load_grid_parameters(INPUT_FILE)
+    fcr_prices, fcr_volumes = load_fcr_prices(INPUT_FILE, da, case.include_fcr_n)
+    mfrr = load_mfrr_data(INPUT_FILE, da, case.include_mfrr_eam)
     da_prices = da["price_eur_per_mwh"].tolist()
     # build_model requires a schedule of this length. Case C optimises hydro internally.
     hydro_schedule = [0.0] * len(da_prices)
@@ -188,7 +191,7 @@ def main():
 
     summary = pd.DataFrame(summary_rows)
 
-    output = PROJECT_DIR / "results" / "sensitivity_results.xlsx"
+    output = RESULTS_DIR / "Sensitivity" / "sensitivity_results.xlsx"
     output.parent.mkdir(parents=True, exist_ok=True)
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         tables = {

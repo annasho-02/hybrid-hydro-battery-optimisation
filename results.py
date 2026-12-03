@@ -93,6 +93,21 @@ def collect_results(m, da, batt, case):
         ],
     })
 
+    summary.loc[len(summary)] = [
+        "battery_charging_mwh",
+        operation["charge_mw"].sum() * case.delta_h,
+    ]
+    summary.loc[len(summary)] = [
+        "battery_discharging_mwh",
+        operation["discharge_mw"].sum() * case.delta_h,
+    ]
+
+    summary.loc[len(summary)] = [
+        "battery_throughput_mwh",
+        (operation["charge_mw"].sum() + operation["discharge_mw"].sum())
+        * case.delta_h,
+    ]
+
     if case.hydro_mode in ("fixed", "cooptimized"):
         T = len(m.T)
 
@@ -291,7 +306,7 @@ def save_results(
     """Save results, slack and dual values to Excel."""
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    with pd.ExcelWriter(output_dir / "results.xlsx") as writer:
+    with pd.ExcelWriter(output_dir / f"results_{output_dir.name}.xlsx") as writer:
         summary.to_excel(
             writer, sheet_name="Summary", index=False
         )
@@ -337,433 +352,7 @@ def save_hydro_results(m, da, inflow, output_dir):
 
 
 
-def plot_results(m, batt, case, output_dir, da):
-    """Plot prices, battery operation and FCR-N reserves."""
-    hours = [t * case.delta_h for t in range(len(m.T) + 1)]
-
-    da_prices = [pyo.value(m.lambda_DA[t]) for t in m.T]
-    charging = [-pyo.value(m.p_ch[t]) for t in m.T]
-    discharging = [pyo.value(m.p_dis[t]) for t in m.T]
-    energy = [pyo.value(m.e[k]) for k in m.E]
-
-    # Repeat hourly FCR-N values for the four DA periods
-    reserve = [pyo.value(m.r_FCR[t // 4]) for t in m.T]
-    fcr_prices = [pyo.value(m.lambda_FCR[t // 4]) for t in m.T]
-    fcr_market_limit = [pyo.value(m.fcr_market_share * m.FCRVolume[t // 4]) for t in m.T]       # Maximum FCR-N offer based on the assumed market share
-
-    power_factor = pyo.value(m.fcr_power_factor)
-    duration = pyo.value(m.fcr_energy_hours)
-
-    # Available DA power after reserving FCR-N capacity
-    upper_power = [
-        batt.P_dis_max - power_factor * r for r in reserve
-    ]
-    lower_power = [
-        -batt.P_ch_max + power_factor * r for r in reserve
-    ]
-
-    # Allowed stored-energy range with FCR-N
-    lower_energy = [
-        batt.E_min + r * duration / batt.eta_dis for r in reserve
-    ]
-    upper_energy = [
-        batt.E_max - batt.eta_ch * r * duration for r in reserve
-    ]
-
-    fig, axes = plt.subplots(
-        5, 1,
-        figsize=(13, 14),
-        sharex=True,
-        constrained_layout=True,
-    )
-
-    # 1. Day-ahead prices
-    axes[0].stairs(da_prices, hours, color="black")
-    axes[0].set_ylabel("DA price\n[EUR/MWh]")
-
-    # 2. DA charging and discharging
-    axes[1].stairs(
-        charging, hours,
-        color="tab:blue",
-        fill=True, alpha=0.7, label="Battery charging",
-    )
-    axes[1].stairs(
-        discharging, hours,
-        color="tab:orange",
-        fill=True, alpha=0.7, label="Battery discharging",
-    )
-    axes[1].stairs(
-        upper_power, hours,
-        color="grey", linestyle="--", label="Battery power bounds with FCR-N\n(excludes energy and grid constraints)",
-    )
-    axes[1].stairs(
-        lower_power, hours,
-        color="grey", linestyle="--",
-    )
-    axes[1].axhline(0, color="black", linewidth=0.7)
-    axes[1].set_ylabel("Power [MW]")
-    axes[1].legend(loc="upper right")
-
-    # 3. FCR-N capacity and price
-    axes[2].stairs(
-        reserve, hours,
-        color="tab:purple", label="FCR-N capacity",
-    )
-    axes[2].set_ylim(0, 1.1 * max(max(reserve), 0.1))
-    axes[2].set_ylabel("FCR-N capacity\n[MW]", color="tab:purple")
-
-    if case.include_fcr_n:
-        price_axis = axes[2].twinx()
-        price_axis.stairs(
-            fcr_prices, hours,
-            color="tab:brown", linestyle="--", label="FCR-N price",
-        )
-        price_axis.set_ylabel(
-            "FCR-N price\n[EUR/(MW h)]", color="tab:brown",
-        )
-
-        # Combine labels from both axes
-        lines, labels = axes[2].get_legend_handles_labels()
-        price_lines, price_labels = price_axis.get_legend_handles_labels()
-        axes[2].legend(
-            lines + price_lines,
-            labels + price_labels,
-            loc="upper right",
-        )
-    else:
-        axes[2].legend(loc="upper right")
-
-    # 4. Stored energy and allowed range
-    if case.include_fcr_n:
-        # Extend the final value to match the time edges
-        axes[3].fill_between(
-            hours,
-            lower_energy + [lower_energy[-1]],
-            upper_energy + [upper_energy[-1]],
-            step="post",
-            color="tab:grey", alpha=0.12,
-            label="Allowed energy range with FCR-N",
-        )
-        axes[3].stairs(
-            lower_energy, hours,
-            color="tab:grey", linestyle="--", linewidth=1,
-        )
-        axes[3].stairs(
-            upper_energy, hours,
-            color="tab:grey", linestyle="--", linewidth=1,
-        )
-
-    axes[3].plot(
-        hours, energy,
-        color="tab:green", linewidth=1.5,
-        label="Stored energy",
-    )
-    axes[3].axhline(
-        batt.E_min,
-        color="grey", linestyle=":", label="Battery energy limits",
-    )
-    axes[3].axhline(
-        batt.E_max,
-        color="grey", linestyle=":",
-    )
-    axes[3].set_ylabel("Stored energy\n[MWh]")
-    axes[3].set_xticks(range(0, 25, 2))
-    axes[3].legend(loc="upper right")
-
-    # 5. Hydropower and shared grid connection
-    hydro_power = [
-        pyo.value(m.p_hydro[t]) for t in m.T
-    ]
-    grid_power = [
-        pyo.value(m.p_grid[t]) for t in m.T
-    ]
-
-    reserve_margin = [power_factor * r for r in reserve]
-    grid_upper = [
-        p + margin for p, margin in zip(grid_power, reserve_margin)
-    ]
-    grid_lower = [
-        p - margin for p, margin in zip(grid_power, reserve_margin)
-    ]
-
-    # Light shading for the reserved response around scheduled power
-    if case.include_fcr_n:
-        axes[4].fill_between(
-            hours,
-            grid_lower + [grid_lower[-1]],
-            grid_upper + [grid_upper[-1]],
-            step="post",
-            color="tab:purple",
-            alpha=0.12,
-            linewidth=0,
-            label="Reserved FCR-N margin",
-            zorder=1,
-        )
-
-    axes[4].stairs(
-        grid_power,
-        hours,
-        color="black",
-        linewidth=1.2,
-        label="Grid power",
-        zorder=3,
-    )
-
-    # Draw hydropower above the shading and grid-power curve
-    axes[4].stairs(
-        hydro_power,
-        hours,
-        color="tab:blue",
-        linestyle="--",
-        linewidth=2,
-        label="Hydropower production",
-        zorder=4,
-    )
-
-    if case.include_grid_limits:
-        axes[4].axhline(
-            pyo.value(m.P_export_max),
-            color="tab:red",
-            linestyle=":",
-            linewidth=1.5,
-            label="Grid limits",
-            zorder=2,
-        )
-        axes[4].axhline(
-            -pyo.value(m.P_import_max),
-            color="tab:red",
-            linestyle=":",
-            linewidth=1.5,
-            zorder=2,
-        )
-
-    axes[4].axhline(0, color="grey", linewidth=0.7)
-    axes[4].set_ylabel("Grid power\n[MW]")
-    axes[4].set_xlabel("Time [h]")
-    axes[4].set_xticks(range(0, 25, 2))
-    
-    
-    panel_titles = [
-        "(a) DA price",
-        "(b) Battery schedule",
-        "(c) FCR-N capacity and price",
-        "(d) Battery stored energy",
-        "(e) Shared grid connection",
-    ]
-
-    for ax, title in zip(axes, panel_titles):
-        ax.set_title(title, loc="left", fontsize=10)
-
-    # Place legends to the right, outside the data area
-    for i in [1, 3, 4]:
-        axes[i].legend(
-            loc="upper left",
-            bbox_to_anchor=(1.02, 1),
-            fontsize=8,
-            frameon=False,
-        )
-
-    # Include both capacity and price in the FCR-N legend
-    handles, labels = axes[2].get_legend_handles_labels()
-
-    if case.include_fcr_n:
-        price_handles, price_labels = price_axis.get_legend_handles_labels()
-        handles += price_handles
-        labels += price_labels
-
-    axes[2].legend(
-        handles,
-        labels,
-        loc="upper left",
-        bbox_to_anchor=(1.12, 1),
-        fontsize=8,
-        frameon=False,
-    )
-    
-    for ax in axes:
-        ax.grid(alpha=0.3)
-        ax.set_xlim(0, hours[-1])
-
-    # Read the delivery date from the DA input
-    delivery_date = da["timestamp_start"].iloc[0].strftime("%d %B %Y")
-
-    grid_label = (
-        "with shared grid limits"
-        if case.include_grid_limits
-        else "without shared grid limits"
-    )
-
-    fig.suptitle(
-        f"{case.case_name}\n"
-        f"{delivery_date} — {grid_label}\n"
-        f"Battery DA: {pyo.value(m.DARevenue):.3f} EUR | "
-        f"FCR-N: {pyo.value(m.FCRRevenue):.3f} EUR | "
-        f"Hydro DA: {pyo.value(m.HydroDARevenue):.3f} EUR\n"
-        f"Battery profit: {pyo.value(m.BatteryProfit):.3f} EUR | "
-        f"Total profit: {pyo.value(m.Profit):.3f} EUR"
-    )
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_dir / "operation.png", dpi=300)
-    fig.savefig(output_dir / "operation.pdf")
-
-    #plt.show()
-    plt.close(fig)
-
-
-
-def plot_binding_constraints(m, da, case, output_dir, tol=1e-6):
-    """Show binding constraints for each DA period."""
-    from matplotlib.colors import ListedColormap
-    from matplotlib.patches import Patch
-
-    if not case.include_fcr_n:
-        return
-
-    periods = list(m.T)
-    rows = []
-    labels = []
-
-    def add_row(label, slack_values):
-        # 0: available capacity, 1: binding, 2: violation
-        states = [
-            2 if s < -tol else 1 if abs(s) <= tol else 0
-            for s in slack_values
-        ]
-        labels.append(label)
-        rows.append(states)
-
-    # Shared grid constraints
-    if case.include_grid_limits:
-        add_row(
-            "Grid export",
-            [m.GridExport[t].uslack() for t in periods],
-        )
-        add_row(
-            "Grid import",
-            [m.GridImport[t].lslack() for t in periods],
-        )
-
-    # Battery power reserved for FCR-N
-    add_row(
-        "Battery upward power",
-        [m.FCRUpPower[t].uslack() for t in periods],
-    )
-    add_row(
-        "Battery downward power",
-        [m.FCRDownPower[t].uslack() for t in periods],
-    )
-
-    # Check both start and end of every period
-    add_row(
-        "Upward energy buffer",
-        [
-            min(m.FCRUpEnergy[t, k].uslack() for k in [0, 1])
-            for t in periods
-        ],
-    )
-    add_row(
-        "Downward energy buffer",
-        [
-            min(m.FCRDownEnergy[t, k].uslack() for k in [0, 1])
-            for t in periods
-        ],
-    )
-
-    # Repeat the hourly market constraint across its four periods
-    add_row(
-        "FCR-N market-share limit",
-        [m.FCRMarketVolume[t // 4].uslack() for t in periods],
-    )
-
-    horizon_hours = len(periods) * case.delta_h
-
-    fig, ax = plt.subplots(
-        figsize=(12, 4.5),
-        constrained_layout=True,
-    )
-
-    # Positive slack, binding, violation
-    colours = ["#FFF5FA", "#A779B5", "#C13564"]
-
-    ax.imshow(
-        rows,
-        aspect="auto",
-        interpolation="nearest",
-        cmap=ListedColormap(colours),
-        vmin=-0.5,
-        vmax=2.5,
-        extent=(0, horizon_hours, len(rows) - 0.5, -0.5),
-    )
-
-    ax.set_yticks(range(len(labels)))
-    ax.set_yticklabels(labels)
-
-    # Show every hour on the time axis
-    ax.set_xticks(range(0, int(horizon_hours) + 1))
-    ax.tick_params(axis="x", labelsize=9)
-
-    # Draw the grid above the coloured cells
-    ax.set_axisbelow(False)
-
-    # Clear boundaries between constraint rows
-    for boundary in range(len(rows) + 1):
-        ax.axhline(
-            boundary - 0.5,
-            color="#aaaaaa",
-            linewidth=0.7,
-            zorder=3,
-        )
-
-    # Clear vertical lines at each full hour
-    for hour in range(int(horizon_hours) + 1):
-        ax.axvline(
-            hour,
-            color="#B8A5B5",
-            linewidth=0.7,
-            zorder=3,
-        )
-
-    # Faint lines between the 15-minute periods
-    for t in range(1, len(periods)):
-        if t % 4 != 0:
-            ax.axvline(
-                t * case.delta_h,
-                color="#EADDE7",
-                linewidth=0.3,
-                zorder=3,
-            )
-
-    ax.set_xlabel("Time [h]")
-
-    delivery_date = da["timestamp_start"].iloc[0].strftime("%d %B %Y")
-    ax.set_title(
-        f"Binding constraints — {delivery_date}\n"
-        "Energy-buffer rows: binding at period start or end"
-    )
-
-    ax.legend(
-        handles=[
-            Patch(facecolor=colours[0], label="Positive slack"),
-            Patch(facecolor=colours[1], label="Binding"),
-            Patch(facecolor=colours[2], label="Violation"),
-        ],
-        loc="upper center",
-        bbox_to_anchor=(0.5, -0.18),
-        ncol=3,
-        frameon=False,
-    )
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_dir / "binding_constraints.png", dpi=300)
-    fig.savefig(output_dir / "binding_constraints.pdf")
-
-    #plt.show()
-    plt.close(fig)
-
-
-
-def plot_results2(m, batt, case, output_dir, da):
+def plot_case_operation(m, batt, case, output_dir, da):
     """Plot battery operation, market participation and stored energy."""
 
     hours = [
@@ -1181,293 +770,15 @@ def plot_results2(m, batt, case, output_dir, da):
     )
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_dir / "operation.png", dpi=300)
-    fig.savefig(output_dir / "operation.pdf")
+    fig.savefig(output_dir / f"operation_{output_dir.name}.png", dpi=300)
+    fig.savefig(output_dir / f"operation_{output_dir.name}.pdf")
 
     #plt.show()
     plt.close(fig)
 
 
 
-
-def plot_binding_constraints3(m, da, case, output_dir, tol=1e-6):
-    """Plot constraint slack for the DA schedule and actual operation."""
-    from matplotlib.colors import ListedColormap
-    from matplotlib.patches import Patch
-
-    periods = list(m.T)
-    rows = []
-    labels = []
-    group_boundaries = []
-
-    def add_row(label, slack_values, participating=None):
-        states = []
-
-        for i, slack in enumerate(slack_values):
-            if slack < -tol:
-                states.append(2)
-            elif participating is not None and not participating[i]:
-                states.append(3)
-            elif abs(slack) <= tol:
-                states.append(1)
-            else:
-                states.append(0)
-
-        labels.append(label)
-        rows.append(states)
-
-    # Grid limits for actual operation and the DA schedule
-    if case.include_grid_limits:
-        add_row(
-            "Grid export: actual",
-            [m.GridExport[t].uslack() for t in periods],
-        )
-        add_row(
-            "Grid import: actual",
-            [m.GridImport[t].lslack() for t in periods],
-        )
-
-        if case.include_mfrr_eam:
-            add_row(
-                "Grid export: DA",
-                [m.GridExportBaseline[t].uslack() for t in periods],
-            )
-            add_row(
-                "Grid import: DA",
-                [m.GridImportBaseline[t].lslack() for t in periods],
-            )
-
-    if case.include_fcr_n:
-        if rows:
-            group_boundaries.append(len(rows) - 0.5)
-
-        # Power available for FCR-N
-        add_row(
-            "Upward power margin: DA",
-            [m.FCRUpPower[t].uslack() for t in periods],
-        )
-        add_row(
-            "Downward power margin: DA",
-            [m.FCRDownPower[t].uslack() for t in periods],
-        )
-
-        if case.include_mfrr_eam:
-            add_row(
-                "Upward power margin: actual",
-                [m.FCRUpPowerActual[t].uslack() for t in periods],
-            )
-            add_row(
-                "Downward power margin: actual",
-                [m.FCRDownPowerActual[t].uslack() for t in periods],
-            )
-
-        group_boundaries.append(len(rows) - 0.5)
-
-        # Use the smaller slack at the start and end of each period
-        add_row(
-            "Upward energy buffer: actual",
-            [
-                min(
-                    m.FCRUpEnergy[t, k].uslack()
-                    for k in (0, 1)
-                )
-                for t in periods
-            ],
-        )
-        add_row(
-            "Downward energy buffer: actual",
-            [
-                min(
-                    m.FCRDownEnergy[t, k].uslack()
-                    for k in (0, 1)
-                )
-                for t in periods
-            ],
-        )
-
-        if case.enforce_da_soc:
-            add_row(
-                "Upward energy buffer: DA",
-                [
-                    min(
-                        m.FCRUpEnergyDA[t, k].uslack()
-                        for k in (0, 1)
-                    )
-                    for t in periods
-                ],
-            )
-            add_row(
-                "Downward energy buffer: DA",
-                [
-                    min(
-                        m.FCRDownEnergyDA[t, k].uslack()
-                        for k in (0, 1)
-                    )
-                    for t in periods
-                ],
-            )
-
-        group_boundaries.append(len(rows) - 0.5)
-
-        # Repeat hourly FCR-N limits across their four quarter-hours
-        fcr_active = [
-            pyo.value(m.y_FCR[t // 4]) > 0.5
-            for t in periods
-        ]
-
-        add_row(
-            "FCR-N market-share limit",
-            [m.FCRMarketVolume[t // 4].uslack() for t in periods],
-            fcr_active,
-        )
-        add_row(
-            "FCR-N minimum bid",
-            [m.FCRMinimumBid[t // 4].uslack() for t in periods],
-            fcr_active,
-        )
-
-    # Show mFRR bid limits when the direction is selected
-    if case.include_mfrr_eam:
-        if rows:
-            group_boundaries.append(len(rows) - 0.5)
-
-        for direction in ("up", "down"):
-            active = [
-                pyo.value(m.y_MFRR[t, direction]) > 0.5
-                for t in periods
-            ]
-
-            add_row(
-                f"mFRR {direction}: activation upper bound",
-                [
-                    m.MFRRParticipation[t, direction].uslack()
-                    for t in periods
-                ],
-                active,
-            )
-            add_row(
-                f"mFRR {direction}: minimum bid",
-                [
-                    m.MFRRMinimumBid[t, direction].uslack()
-                    for t in periods
-                ],
-                active,
-            )
-
-    if not rows:
-        return
-
-    horizon_hours = len(periods) * case.delta_h
-
-    colours = [
-        "#FFF5FA",  # Positive slack
-        "#A779B5",  # Binding
-        "#C13564",  # Violation
-        "#E2E2E2",  # No participation
-    ]
-
-    fig, ax = plt.subplots(
-        figsize=(14, max(4.5, 0.4 * len(rows) + 2)),
-        constrained_layout=True,
-    )
-
-    ax.imshow(
-        rows,
-        aspect="auto",
-        interpolation="nearest",
-        cmap=ListedColormap(colours),
-        vmin=-0.5,
-        vmax=3.5,
-        extent=(
-            0,
-            horizon_hours,
-            len(rows) - 0.5,
-            -0.5,
-        ),
-    )
-
-    ax.set_yticks(range(len(labels)))
-    ax.set_yticklabels(labels, fontsize=9)
-
-    tick_step = max(1, int(horizon_hours / 24))
-    ax.set_xticks(
-        range(0, int(horizon_hours) + 1, tick_step)
-    )
-    ax.tick_params(axis="x", labelsize=9)
-
-    # Separate rows and groups
-    for boundary in range(len(rows) + 1):
-        ax.axhline(
-            boundary - 0.5,
-            color="#BBBBBB",
-            linewidth=0.5,
-        )
-
-    for boundary in group_boundaries:
-        ax.axhline(
-            boundary,
-            color="#777777",
-            linewidth=1.2,
-        )
-
-    for hour in range(0, int(horizon_hours) + 1, tick_step):
-        ax.axvline(
-            hour,
-            color="#B8A5B5",
-            linewidth=0.6,
-        )
-
-    # Show quarter-hour boundaries for short horizons
-    if len(periods) <= 192:
-        for t in range(1, len(periods)):
-            hour = t * case.delta_h
-
-            if abs(hour - round(hour)) > 1e-8:
-                ax.axvline(
-                    hour,
-                    color="#EADDE7",
-                    linewidth=0.25,
-                )
-
-    delivery_date = (
-        da["timestamp_start"].iloc[0].strftime("%d %B %Y")
-    )
-
-    ax.set_xlabel("Time from start [h]")
-    ax.set_title(
-        f"Binding constraints — {delivery_date}\n"
-        "Energy buffers: checked at period start and end",
-        fontsize=11,
-    )
-
-    legend_labels = [
-        "Positive slack",
-        "Binding",
-        "Violation",
-        "No participation",
-    ]
-
-    ax.legend(
-        handles=[
-            Patch(facecolor=colour, label=label)
-            for colour, label in zip(colours, legend_labels)
-        ],
-        loc="upper center",
-        bbox_to_anchor=(0.5, -0.09),
-        ncol=4,
-        frameon=False,
-    )
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_dir / "binding_constraints.png", dpi=300)
-    fig.savefig(output_dir / "binding_constraints.pdf")
-
-    #plt.show()
-    plt.close(fig)
-
-
-
-def plot_binding_constraints2(
+def plot_case_constraints(
     m,
     da,
     case,
@@ -1786,11 +1097,11 @@ def plot_binding_constraints2(
         output_dir.mkdir(parents=True, exist_ok=True)
 
         fig.savefig(
-            output_dir / "binding_constraints.pdf",
+            output_dir / f"binding_constraints_{output_dir.name}.pdf",
             bbox_inches="tight",
         )
         fig.savefig(
-            output_dir / "binding_constraints.png",
+            output_dir / f"binding_constraints_{output_dir.name}.png",
             dpi=300,
             bbox_inches="tight",
         )
@@ -1803,11 +1114,10 @@ def plot_hydro_comparison(
     fixed_file,
     coopt_file,
     output_dir,
-    export_limit=14.0,
-    import_limit=2.0,
+    export_limit,
+    import_limit,
 ):
     """Compare fixed and cooptimised hydropower operation."""
-    from pathlib import Path
 
     fixed = pd.read_excel(fixed_file, sheet_name="Operation")
     coopt = pd.read_excel(coopt_file, sheet_name="Operation")
@@ -1954,8 +1264,6 @@ def plot_hydro_comparison(
 
 def plot_market_conditions(da, fcr_prices, mfrr, output_dir):
     """Plot historical market inputs, independently of operating cases."""
-    from pathlib import Path
-    import numpy as np
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -2201,8 +1509,6 @@ def plot_market_participation_comparison(
     fcr_energy_hours=1.0,
 ):
     """Create an A–B comparison and a separate DA–mFRR figure."""
-    from pathlib import Path
-    import numpy as np
 
     a = pd.read_excel(case_a_file, sheet_name="Operation")
     b = pd.read_excel(case_b_file, sheet_name="Operation")
@@ -2559,8 +1865,8 @@ def plot_joint_optimisation_comparison(
     case_b_file,
     case_c_file,
     output_dir,
-    export_limit_mw=14.0,
-    import_limit_mw=2.0,
+    export_limit_mw,
+    import_limit_mw,
     fcr_power_factor=1.34,
 ):
     """
