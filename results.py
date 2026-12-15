@@ -1362,16 +1362,14 @@ def plot_market_conditions(da, fcr_prices, mfrr, output_dir):
         axes[2].set_ylim(bottom=0)
 
         # Shared time axis
-        ticks = np.arange(0, hours[-1] + 0.001, 3)
-        axes[2].set_xticks(
-            ticks,
-            [f"{int(h):02d}:00" for h in ticks],
-        )
+        ticks = np.arange(0, int(hours[-1]) + 1)
+        axes[2].set_xticks(ticks, [f"{hour:02d}" for hour in ticks])
         axes[2].set_xlim(0, hours[-1])
         axes[2].set_xlabel("Time of day")
 
         for ax in axes:
             ax.grid(axis="y", alpha=0.25)
+            ax.grid(axis="x", color="#ECECEC", linewidth=0.5)
             ax.set_axisbelow(True)
             ax.margins(y=0.18)
             ax.legend(
@@ -1525,8 +1523,8 @@ def plot_market_participation_comparison(
 
     hours = np.arange(n + 1) * 0.25
     centres = hours[:-1] + 0.125
-    ticks = np.arange(0, 25, 3)
-    tick_labels = [f"{int(h):02d}:00" for h in ticks]
+    ticks = np.arange(0, 25)
+    tick_labels = [f"{hour:02d}" for hour in ticks]
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1542,6 +1540,7 @@ def plot_market_participation_comparison(
         ax.set_xlim(0, 24)
         ax.set_xticks(ticks, tick_labels)
         ax.grid(axis="y", alpha=0.25)
+        ax.grid(axis="x", color="#ECECEC", linewidth=0.5)
         ax.set_axisbelow(True)
 
     def save_figure(fig, filename):
@@ -1743,6 +1742,11 @@ def plot_market_participation_comparison(
         for row in axes:
             for ax in row:
                 format_time_axis(ax)
+                ax.set_xticks(
+                    ticks,
+                    [label if hour % 2 == 0 else ""
+                     for hour, label in zip(ticks, tick_labels)],
+                )
 
             row[1].tick_params(labelleft=False)
 
@@ -1790,9 +1794,9 @@ def plot_market_participation_comparison(
             b["da_power_mw"].to_numpy(),
             hours,
             baseline=None,
-            color="black",
-            linestyle="--",
+            color=colours["energy"],
             linewidth=1.3,
+            zorder=3,
             label="DA schedule",
         )
         ax.stairs(
@@ -1801,18 +1805,20 @@ def plot_market_participation_comparison(
             baseline=None,
             color=colours["discharge"],
             linewidth=1.3,
+            zorder=2,
             label="Upward mFRR",
         )
         ax.stairs(
             b["battery_actual_power_mw"].to_numpy(),
             hours,
             baseline=None,
-            color=colours["energy"],
-            linewidth=1.7,
+            color="black",
+            linestyle="--",
+            linewidth=1.5,
+            zorder=4,
             label="Actual battery power",
         )
 
-        # Draw last so downward activation remains visible
         ax.stairs(
             -b["mfrr_down_mw"].to_numpy(),
             hours,
@@ -1820,7 +1826,7 @@ def plot_market_participation_comparison(
             color=colours["charge"],
             linestyle=":",
             linewidth=2.2,
-            zorder=5,
+            zorder=2,
             label="Downward mFRR",
         )
 
@@ -2178,37 +2184,20 @@ def plot_joint_optimisation_comparison(
             columnspacing=1.5,
         )
 
-        # Common formatting
+        # Hourly labels and aligned gridlines across the panels
+        ticks = np.arange(
+            int(np.ceil(edges[0])),
+            int(np.floor(edges[-1])) + 1,
+        )
+        axes[-1].set_xticks(ticks, [f"{hour:02d}" for hour in ticks])
+        axes[-1].set_xlabel("Time of day")
+
         for ax in axes:
             ax.set_axisbelow(True)
-            ax.grid(
-                axis="y",
-                color="#E5E5E5",
-                linewidth=0.6,
-            )
-            ax.tick_params(
-                axis="both",
-                labelsize=9,
-            )
+            ax.grid(axis="y", color="#E5E5E5", linewidth=0.6)
+            ax.grid(axis="x", color="#ECECEC", linewidth=0.5)
+            ax.tick_params(axis="both", labelsize=9)
             ax.set_xlim(edges[0], edges[-1])
-
-        ticks = np.arange(
-            edges[0],
-            edges[-1] + 1e-9,
-            3.0,
-        )
-
-        if not np.isclose(ticks[-1], edges[-1]):
-            ticks = np.append(ticks, edges[-1])
-
-        tick_labels = []
-        for hour in ticks:
-            hh, mm = divmod(round(hour * 60), 60)
-            tick_labels.append(f"{hh:02d}:{mm:02d}")
-
-        axes[-1].set_xticks(ticks)
-        axes[-1].set_xticklabels(tick_labels)
-        axes[-1].set_xlabel("Time of day")
 
         output_dir = Path(output_dir)
         output_dir.mkdir(
@@ -2225,7 +2214,6 @@ def plot_joint_optimisation_comparison(
             )
 
         plt.close(fig)
-
 
 
 
@@ -2334,3 +2322,6 @@ def plot_fcr_dispatch_sensitivity(results_dir):
 
     fig.savefig(results_dir / "sensitivity_fcr_dispatch.pdf")
     plt.close(fig)
+
+
+
